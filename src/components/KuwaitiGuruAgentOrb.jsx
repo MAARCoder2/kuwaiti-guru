@@ -1,10 +1,19 @@
 import React, { useEffect, useRef } from 'react';
 import '../styles/kuwaiti-guru-orb.css';
 
-export function KuwaitiGuruAgentOrb({ state = 'idle', audioLevel, onClick }) {
+export function KuwaitiGuruAgentOrb({
+  state = 'idle',
+  audioLevel,
+  onPressStart,
+  onPressEnd,
+  onPressCancel,
+  onClick,
+}) {
   const canvasRef = useRef(null);
   const stateRef = useRef(state);
   const levelRef = useRef(audioLevel);
+  const activePointerIdRef = useRef(null);
+  const spaceHeldRef = useRef(false);
 
   stateRef.current = state;
   levelRef.current = audioLevel;
@@ -72,12 +81,68 @@ export function KuwaitiGuruAgentOrb({ state = 'idle', audioLevel, onClick }) {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
+  const handlePointerDown = (e) => {
+    // Only respond to primary mouse button (touch/pen always pass)
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activePointerIdRef.current !== null) return;
+    activePointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {}
+    if (onPressStart) {
+      onPressStart(e);
+    } else if (onClick) {
+      onClick(e);
+    }
+  };
+
+  const handlePointerUp = (e) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    activePointerIdRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+      }
+    } catch {}
+    if (onPressEnd) onPressEnd(e);
+  };
+
+  const handlePointerCancel = (e) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    activePointerIdRef.current = null;
+    if (onPressCancel) onPressCancel(e);
+    else if (onPressEnd) onPressEnd(e);
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.code === 'Space' && !e.repeat && !spaceHeldRef.current) {
+      e.preventDefault();
+      spaceHeldRef.current = true;
+      if (onPressStart) onPressStart(e);
+    }
+  };
+
+  const handleKeyUp = (e) => {
+    if (e.code === 'Space' && spaceHeldRef.current) {
+      e.preventDefault();
+      spaceHeldRef.current = false;
+      if (onPressEnd) onPressEnd(e);
+    }
+  };
+
   return (
     <div className="kg-orb-stage">
       <canvas ref={canvasRef} width={520} height={520} className="kg-orb-canvas" />
       <button
         type="button"
-        onClick={onClick}
+        onPointerDown={onPressStart ? handlePointerDown : undefined}
+        onPointerUp={onPressEnd ? handlePointerUp : undefined}
+        onPointerCancel={onPressCancel || onPressEnd ? handlePointerCancel : undefined}
+        onClick={onPressStart ? undefined : onClick}
+        onContextMenu={(e) => e.preventDefault()}
+        onDragStart={(e) => e.preventDefault()}
+        onKeyDown={onPressStart ? handleKeyDown : undefined}
+        onKeyUp={onPressEnd ? handleKeyUp : undefined}
         className="kg-agent-orb"
         data-state={state}
         aria-label={`Kuwaiti Guru Agent: ${state}`}

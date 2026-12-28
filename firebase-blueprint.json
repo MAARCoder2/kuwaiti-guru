@@ -101,6 +101,18 @@
           "description": "Adaptive summary note maintained by the teacher across sessions",
           "maxLength": 600
         },
+        "learnerHarness": {
+          "type": "object",
+          "description": "Compact Mini Harness² self-improvement memory updated in the background by reflectAndUpdateHarness",
+          "properties": {
+            "weakSounds": { "type": "array", "maxItems": 6, "description": "Up to 6 Kuwaiti words/sounds (<= 80 chars each)" },
+            "masteredPatterns": { "type": "array", "maxItems": 8, "description": "Up to 8 mastered patterns (<= 80 chars each)" },
+            "learningStyleNotes": { "type": "string", "maxLength": 200 },
+            "nextSessionFocus": { "type": "string", "maxLength": 200 },
+            "personalGuardrails": { "type": "array", "maxItems": 4, "description": "Up to 4 teaching rules (<= 120 chars each)" },
+            "updatedAt": { "type": "number" }
+          }
+        },
         "createdAt": {
           "type": "number",
           "description": "Unix timestamp ms"

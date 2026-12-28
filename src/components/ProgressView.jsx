@@ -96,15 +96,50 @@ export default function ProgressView({
         </p>
       </div>
 
-      {/* Teacher Memory Card */}
-      <div className="bg-[#FDF8EC] rounded-2xl p-5 border border-[#EEDBB0]">
-        <div className="flex items-center gap-2 mb-2">
+      {/* Teacher Memory & Mini Harness² Card */}
+      <div className="bg-[#FDF8EC] rounded-2xl p-5 border border-[#EEDBB0] space-y-3">
+        <div className="flex items-center gap-2">
           <Brain className="w-5 h-5 text-[#9B6A18]" />
-          <h3 className="font-bold text-[#7C5511]">উস্তাদের মেমোরি নোট (আপনার বর্তমান অবস্থা)</h3>
+          <h3 className="font-bold text-[#7C5511]">উস্তাদের মেমোরি ও অ্যাডাপ্টিভ লার্নিং</h3>
         </div>
         <p className="text-sm text-[#4F390F] leading-relaxed">
           {profile?.teacherMemory || 'এখনো কোনো সেশন নোট নেই। প্রথম ক্লাস শুরু করলেই আমি আপনার অগ্রগতি লিখে রাখব!'}
         </p>
+
+        {profile?.learnerHarness && (
+          <div className="pt-3 border-t border-[#EEDBB0] space-y-2 text-xs text-[#4F390F]">
+            {profile.learnerHarness.nextSessionFocus && (
+              <p>
+                <strong>পরবর্তী ফোকাস:</strong> {profile.learnerHarness.nextSessionFocus}
+              </p>
+            )}
+            {profile.learnerHarness.learningStyleNotes && (
+              <p>
+                <strong>শেখার ধরন:</strong> {profile.learnerHarness.learningStyleNotes}
+              </p>
+            )}
+            {Array.isArray(profile.learnerHarness.weakSounds) && profile.learnerHarness.weakSounds.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 items-center">
+                <strong className="text-[#9E2A2B]">রিভিশন দরকার:</strong>
+                {profile.learnerHarness.weakSounds.map((w, i) => (
+                  <span key={i} className="px-2 py-0.5 rounded-full bg-[#FDECEC] text-[#9E2A2B] font-semibold">
+                    {w}
+                  </span>
+                ))}
+              </div>
+            )}
+            {Array.isArray(profile.learnerHarness.masteredPatterns) && profile.learnerHarness.masteredPatterns.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 items-center">
+                <strong className="text-[#0D5B4B]">আয়ত্ত হয়েছে:</strong>
+                {profile.learnerHarness.masteredPatterns.map((m, i) => (
+                  <span key={i} className="px-2 py-0.5 rounded-full bg-[#E3F5EE] text-[#0D5B4B] font-semibold">
+                    {m}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Gemini Free API Settings Card */}

@@ -1,10 +1,10 @@
 import React from 'react';
-import { AlertCircle, KeyRound, RotateCcw, Check } from 'lucide-react';
+import { AlertCircle, KeyRound, Mic, RotateCcw } from 'lucide-react';
 import { KuwaitiGuruAgentOrb } from './KuwaitiGuruAgentOrb';
 
 const STATUS_LABELS = {
-  idle: 'কথা বলতে আইকনে ট্যাপ করুন',
-  listening: 'শুনছি... কথা শেষ হলে অটো উত্তর দেব',
+  idle: 'কথা বলতে চেপে ধরে রাখুন',
+  listening: 'রেকর্ড হচ্ছে... শেষ হলে আঙুল ছাড়ুন',
   thinking: 'উস্তাদ কুয়েতি শুনছেন ও ভাবছেন...',
   speaking: 'উস্তাদ কুয়েতি উত্তর দিচ্ছেন...',
 };
@@ -14,27 +14,42 @@ const STATUS_HINTS = {
   speaking: 'থামাতে আইকনে ট্যাপ করুন',
 };
 
+function formatDuration(sec = 0) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 export function AgentModeOverlay({
   isOpen,
   state = 'idle',
   language = 'bn',
   onLanguageChange,
+  micStatus = 'prompt', // 'prompt' | 'granted' | 'denied' | 'unsupported'
+  onRequestMic,
+  recordingSeconds = 0,
   arabicSubtitle = '',
   arabicPlainSubtitle = '',
   banglaSubtitle = '',
+  banglaTextForReplay = '',
+  hasBanglaTts = true,
   liveTranscript = '',
   noticeMessage = '',
   errorMessage = '',
   errorType = '', // 'permission' | 'missing_key' | 'api' | 'general' | ''
   audioLevel,
-  onOrbTap,
-  onFinishListening,
+  onPressStart,
+  onPressEnd,
+  onPressCancel,
   onReplayArabic,
+  onReplayBangla,
   onOpenSettings,
   onRetry,
   onClose,
 }) {
   if (!isOpen) return null;
+
+  const needsMicSetup = state === 'idle' && micStatus !== 'granted' && errorType !== 'missing_key';
 
   return (
     <div
@@ -65,26 +80,36 @@ export function AgentModeOverlay({
         <KuwaitiGuruAgentOrb
           state={state}
           audioLevel={audioLevel}
-          onClick={onOrbTap}
+          onPressStart={onPressStart}
+          onPressEnd={onPressEnd}
+          onPressCancel={onPressCancel}
         />
+
+        {/* Live Recording Timer */}
+        {state === 'listening' && (
+          <div className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-[#2ED8A7]/18 border border-[#2ED8A7]/45 text-[#094438] text-xs font-bold tabular-nums">
+            <span className="w-2 h-2 rounded-full bg-[#C84B4B] animate-pulse" />
+            {formatDuration(recordingSeconds)} / 0:25
+          </div>
+        )}
 
         <p className="mt-2 text-sm font-bold tracking-wide text-[#0D5B4B]">
           {STATUS_LABELS[state] || STATUS_LABELS.idle}
         </p>
 
-        {STATUS_HINTS[state] && !errorMessage && !noticeMessage && (
+        {STATUS_HINTS[state] && !errorMessage && !noticeMessage && !needsMicSetup && (
           <p className="mt-1 text-xs text-[#4D635D]">{STATUS_HINTS[state]}</p>
         )}
 
-        {/* Manual finish pill while listening (great for noisy environments) */}
-        {state === 'listening' && (
+        {/* One-Time Pre-Permission Gate (prevents Android OS popup from firing pointercancel mid-hold) */}
+        {needsMicSetup && micStatus !== 'denied' && micStatus !== 'unsupported' && (
           <button
             type="button"
-            onClick={onFinishListening}
-            className="mt-3.5 inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-[#0D5B4B] hover:bg-[#094438] text-white text-xs font-bold shadow-sm transition active:scale-95 cursor-pointer"
+            onClick={onRequestMic}
+            className="mt-3.5 inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#0D5B4B] hover:bg-[#094438] text-white text-xs font-bold shadow-sm transition active:scale-95 cursor-pointer"
           >
-            <Check className="w-3.5 h-3.5" />
-            কথা শেষ ✓
+            <Mic className="w-4 h-4" />
+            মাইক চালু করুন
           </button>
         )}
 
@@ -95,7 +120,7 @@ export function AgentModeOverlay({
           </div>
         )}
 
-        {/* Warm non-scary hint (e.g., no speech detected) */}
+        {/* Friendly non-scary hint (short tap / cancel / no audio) */}
         {noticeMessage && !errorMessage && (
           <div className="mt-3 w-full rounded-2xl bg-[#FDF7E9] border border-[#EEDBB0] px-4 py-2.5 text-xs font-semibold text-[#7C5511]">
             {noticeMessage}
@@ -121,7 +146,7 @@ export function AgentModeOverlay({
           </div>
         )}
 
-        {/* Microphone permission denied or API error notice */}
+        {/* Mic permission denied or API error notice */}
         {errorMessage && errorType !== 'missing_key' && (
           <div className="mt-3 w-full rounded-2xl bg-[#FDECEC] border border-[#F5C2C2] px-4 py-3 text-xs text-[#9E2A2B] space-y-2">
             <div className="flex items-start justify-center gap-2 text-left">
@@ -157,12 +182,14 @@ export function AgentModeOverlay({
         {(arabicSubtitle || banglaSubtitle) && state !== 'listening' && (
           <div className="mt-4 w-full rounded-2xl bg-white/90 border border-[#EAE4D6] px-5 py-4 shadow-sm max-h-[34vh] overflow-y-auto">
             {arabicSubtitle && (
-              <>
-                <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
-                  {arabicSubtitle}
-                </p>
-                {onReplayArabic && (
-                  <div className="mt-2.5 flex items-center justify-center gap-2">
+              <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
+                {arabicSubtitle}
+              </p>
+            )}
+            {(arabicSubtitle || banglaTextForReplay) && (
+              <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                {arabicSubtitle && onReplayArabic && (
+                  <>
                     <button
                       type="button"
                       onClick={() => onReplayArabic(arabicPlainSubtitle || arabicSubtitle, false)}
@@ -177,13 +204,27 @@ export function AgentModeOverlay({
                     >
                       🐢 ধীরে শুনুন
                     </button>
-                  </div>
+                  </>
                 )}
-              </>
+                {banglaTextForReplay && onReplayBangla && hasBanglaTts && (
+                  <button
+                    type="button"
+                    onClick={() => onReplayBangla(banglaTextForReplay)}
+                    className="px-3.5 py-1.5 rounded-full bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0] text-xs font-bold hover:bg-[#F7EBCC] active:scale-95 transition cursor-pointer"
+                  >
+                    🔊 বাংলা
+                  </button>
+                )}
+              </div>
             )}
             {banglaSubtitle && (
               <p className="mt-2.5 text-sm text-[#364943] leading-relaxed whitespace-pre-line">
                 {banglaSubtitle}
+              </p>
+            )}
+            {!hasBanglaTts && banglaSubtitle && (
+              <p className="mt-2 text-[11px] text-[#7C5511]">
+                (এই ফোনে বাংলা ভয়েস প্যাক ইনস্টল নেই — তাই আরবি ভয়েসে ও বাংলা লেখায় দেখানো হচ্ছে)
               </p>
             )}
           </div>

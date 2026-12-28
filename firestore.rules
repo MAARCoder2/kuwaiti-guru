@@ -23,6 +23,7 @@ rules_version = '2';
 //    - lastStudyDate: string (optional, <= 20)
 //    - confidenceScore: number (optional, 0..100)
 //    - teacherMemory: string (optional, <= 600)
+//    - learnerHarness: map (optional: weakSounds<=6, masteredPatterns<=8, learningStyleNotes<=200, nextSessionFocus<=200, personalGuardrails<=4, updatedAt)
 //    - createdAt: number (optional, immutable)
 //    - updatedAt: number (optional)
 //
@@ -100,6 +101,37 @@ service cloud.firestore {
       return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
     }
 
+    function isOptBoundedStrItem(lst, idx, maxLen) {
+      return lst.size() <= idx || (lst[idx] is string && lst[idx].size() <= maxLen);
+    }
+
+    function isValidShortStringList(lst, maxSize, maxItemLen) {
+      return lst is list
+        && lst.size() <= maxSize
+        && isOptBoundedStrItem(lst, 0, maxItemLen)
+        && isOptBoundedStrItem(lst, 1, maxItemLen)
+        && isOptBoundedStrItem(lst, 2, maxItemLen)
+        && isOptBoundedStrItem(lst, 3, maxItemLen)
+        && isOptBoundedStrItem(lst, 4, maxItemLen)
+        && isOptBoundedStrItem(lst, 5, maxItemLen)
+        && isOptBoundedStrItem(lst, 6, maxItemLen)
+        && isOptBoundedStrItem(lst, 7, maxItemLen);
+    }
+
+    function isValidLearnerHarness(h) {
+      return h is map
+        && h.keys().hasOnly([
+          'weakSounds', 'masteredPatterns', 'learningStyleNotes',
+          'nextSessionFocus', 'personalGuardrails', 'updatedAt'
+        ])
+        && (!('weakSounds' in h) || isValidShortStringList(h.weakSounds, 6, 80))
+        && (!('masteredPatterns' in h) || isValidShortStringList(h.masteredPatterns, 8, 80))
+        && isOptString(h, 'learningStyleNotes', 200)
+        && isOptString(h, 'nextSessionFocus', 200)
+        && (!('personalGuardrails' in h) || isValidShortStringList(h.personalGuardrails, 4, 120))
+        && isOptNumber(h, 'updatedAt', 0, 9999999999999);
+    }
+
     function isValidLearnerProfile(data) {
       return data.keys().hasAll(['ownerId', 'onboardingCompleted', 'currentDay', 'dailyMinutes'])
         && data.keys().hasOnly([
@@ -109,7 +141,8 @@ service cloud.firestore {
           'teacherStyle', 'speechSpeed', 'voiceComfort',
           'mainChallenge', 'workContext', 'currentDay',
           'totalPracticeMinutes', 'streakDays', 'lastStudyDate',
-          'confidenceScore', 'teacherMemory', 'createdAt', 'updatedAt'
+          'confidenceScore', 'teacherMemory', 'learnerHarness',
+          'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
         && data.onboardingCompleted is bool
@@ -132,6 +165,7 @@ service cloud.firestore {
         && isOptString(data, 'lastStudyDate', 20)
         && isOptNumber(data, 'confidenceScore', 0, 100)
         && isOptString(data, 'teacherMemory', 600)
+        && (!('learnerHarness' in data) || isValidLearnerHarness(data.learnerHarness))
         && isOptNumber(data, 'createdAt', 0, 9999999999999)
         && isOptNumber(data, 'updatedAt', 0, 9999999999999);
     }

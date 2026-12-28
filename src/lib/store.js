@@ -38,6 +38,32 @@ export async function saveLearnerProfile(uid, data) {
   }
 }
 
+export function sanitizeLearnerHarness(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const cleanList = (arr, maxItems, maxLen) =>
+    Array.isArray(arr)
+      ? arr
+          .map((item) => String(item ?? '').trim().slice(0, maxLen))
+          .filter(Boolean)
+          .slice(0, maxItems)
+      : [];
+
+  return {
+    weakSounds: cleanList(src.weakSounds, 6, 80),
+    masteredPatterns: cleanList(src.masteredPatterns, 8, 80),
+    learningStyleNotes: String(src.learningStyleNotes || '').trim().slice(0, 200),
+    nextSessionFocus: String(src.nextSessionFocus || '').trim().slice(0, 200),
+    personalGuardrails: cleanList(src.personalGuardrails, 4, 120),
+    updatedAt: Date.now(),
+  };
+}
+
+export async function saveLearnerHarness(uid, rawHarness) {
+  const sanitized = sanitizeLearnerHarness(rawHarness);
+  await saveLearnerProfile(uid, { learnerHarness: sanitized });
+  return sanitized;
+}
+
 export function subscribePhraseProgress(uid, onData) {
   const path = 'phraseProgress';
   const q = query(collection(db, path), where('ownerId', '==', uid));
