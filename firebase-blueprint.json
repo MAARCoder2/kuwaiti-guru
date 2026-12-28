@@ -1,0 +1,272 @@
+{
+  "entities": {
+    "LearnerProfile": {
+      "title": "LearnerProfile",
+      "description": "Onboarding profile and adaptive teacher memory for each signed-in learner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the learner",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Preferred name the teacher calls the learner",
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "description": "Account email",
+          "maxLength": 254
+        },
+        "onboardingCompleted": {
+          "type": "boolean",
+          "description": "Whether the learner completed the initial intake interview"
+        },
+        "daysUntilTravel": {
+          "type": "number",
+          "description": "Days remaining before traveling to Kuwait (0 if already there)"
+        },
+        "dailyMinutes": {
+          "type": "number",
+          "description": "Planned daily practice minutes"
+        },
+        "preferredTimeSlot": {
+          "type": "string",
+          "description": "morning | afternoon | evening | night",
+          "maxLength": 30
+        },
+        "arabicLevel": {
+          "type": "string",
+          "description": "none | quran_reader | basic_words",
+          "maxLength": 40
+        },
+        "knownLanguages": {
+          "type": "array",
+          "description": "Languages the learner understands (bangla, english, hindi_urdu)"
+        },
+        "focusScenarios": {
+          "type": "array",
+          "description": "Priority daily scenarios in Kuwait"
+        },
+        "teacherStyle": {
+          "type": "string",
+          "description": "gentle | structured | strict_revision",
+          "maxLength": 40
+        },
+        "speechSpeed": {
+          "type": "string",
+          "description": "slow | normal | natural",
+          "maxLength": 30
+        },
+        "voiceComfort": {
+          "type": "string",
+          "description": "voice_first | listen_then_speak | text_friendly",
+          "maxLength": 40
+        },
+        "mainChallenge": {
+          "type": "string",
+          "description": "Primary fear or difficulty in speaking",
+          "maxLength": 80
+        },
+        "workContext": {
+          "type": "string",
+          "description": "Optional short note about job or daily routine",
+          "maxLength": 200
+        },
+        "currentDay": {
+          "type": "number",
+          "description": "Current active day in the 30-day curriculum (1-30)"
+        },
+        "totalPracticeMinutes": {
+          "type": "number",
+          "description": "Cumulative practice minutes completed"
+        },
+        "streakDays": {
+          "type": "number",
+          "description": "Consecutive study days"
+        },
+        "lastStudyDate": {
+          "type": "string",
+          "description": "ISO date YYYY-MM-DD of the most recent practice session",
+          "maxLength": 20
+        },
+        "confidenceScore": {
+          "type": "number",
+          "description": "Estimated speaking readiness 0-100"
+        },
+        "teacherMemory": {
+          "type": "string",
+          "description": "Adaptive summary note maintained by the teacher across sessions",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Unix timestamp ms"
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Unix timestamp ms"
+        }
+      },
+      "required": ["ownerId", "onboardingCompleted", "currentDay", "dailyMinutes"]
+    },
+    "PhraseProgress": {
+      "title": "PhraseProgress",
+      "description": "Per-user spaced repetition and mastery tracking for each Kuwaiti phrase.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "phraseId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "dayNumber": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "description": "new | learning | weak | mastered",
+          "maxLength": 20
+        },
+        "attempts": {
+          "type": "number"
+        },
+        "correctCount": {
+          "type": "number"
+        },
+        "lastScore": {
+          "type": "number"
+        },
+        "mistakeNote": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "nextReviewAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": ["ownerId", "phraseId", "dayNumber", "status", "attempts", "correctCount"]
+    },
+    "PracticeSession": {
+      "title": "PracticeSession",
+      "description": "Completed practice session logs powering continuity and progress analytics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "dayNumber": {
+          "type": "number"
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "mode": {
+          "type": "string",
+          "description": "voice_lesson | roleplay | revision | quiz",
+          "maxLength": 30
+        },
+        "durationMinutes": {
+          "type": "number"
+        },
+        "practicedCount": {
+          "type": "number"
+        },
+        "masteredCount": {
+          "type": "number"
+        },
+        "weakPhrases": {
+          "type": "array"
+        },
+        "teacherFeedback": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "number"
+        }
+      },
+      "required": ["ownerId", "dayNumber", "mode", "durationMinutes", "createdAt"]
+    },
+    "ChatTurn": {
+      "title": "ChatTurn",
+      "description": "Persistent voice/text tutor conversation turns for teacher memory continuity.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "dayNumber": {
+          "type": "number"
+        },
+        "role": {
+          "type": "string",
+          "description": "user | assistant",
+          "maxLength": 20
+        },
+        "banglaText": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "arabicHarakat": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "arabicPlain": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "banglaPronunciation": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "banglaMeaning": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "dialectNote": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "engineMode": {
+          "type": "string",
+          "description": "gemini | builtin | user",
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "number"
+        }
+      },
+      "required": ["ownerId", "dayNumber", "role", "banglaText", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/learnerProfiles/{uid}": {
+      "schema": "LearnerProfile",
+      "description": "Owner-scoped learner profile, onboarding answers, and adaptive teacher memory."
+    },
+    "/phraseProgress/{progressId}": {
+      "schema": "PhraseProgress",
+      "description": "Owner-scoped mastery and spaced-repetition tracking per phrase."
+    },
+    "/practiceSessions/{sessionId}": {
+      "schema": "PracticeSession",
+      "description": "Owner-scoped practice session history."
+    },
+    "/chatTurns/{turnId}": {
+      "schema": "ChatTurn",
+      "description": "Owner-scoped persistent tutor conversation turns."
+    }
+  }
+}

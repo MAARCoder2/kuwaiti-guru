@@ -1,0 +1,18 @@
+{
+  "name": "কুয়েতি গুরু — ৩০ দিনে কুয়েতি আরবি",
+  "short_name": "কুয়েতি গুরু",
+  "description": "বাংলা থেকে কুয়েতি আরবি শেখার ব্যক্তিগত এআই ভয়েস টিচার",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FBF9F4",
+  "theme_color": "#0D5C4B",
+  "lang": "bn",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

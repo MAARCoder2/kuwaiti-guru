@@ -1,0 +1,243 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. learnerProfiles/{uid} (ID: Firebase Auth UID)
+//    - ownerId: string (required, immutable, == uid)
+//    - displayName: string (optional, <= 80)
+//    - email: string (optional, <= 254)
+//    - onboardingCompleted: bool (required)
+//    - daysUntilTravel: number (optional, 0..365)
+//    - dailyMinutes: number (required, 5..180)
+//    - preferredTimeSlot: string (optional, morning|afternoon|evening|night)
+//    - arabicLevel: string (optional, none|quran_reader|basic_words)
+//    - knownLanguages: list (optional, <= 10)
+//    - focusScenarios: list (optional, <= 15)
+//    - teacherStyle: string (optional, gentle|structured|strict_revision)
+//    - speechSpeed: string (optional, slow|normal|natural)
+//    - voiceComfort: string (optional, voice_first|listen_then_speak|text_friendly)
+//    - mainChallenge: string (optional, <= 80)
+//    - workContext: string (optional, <= 200)
+//    - currentDay: number (required, 1..30)
+//    - totalPracticeMinutes: number (optional, 0..100000)
+//    - streakDays: number (optional, 0..5000)
+//    - lastStudyDate: string (optional, <= 20)
+//    - confidenceScore: number (optional, 0..100)
+//    - teacherMemory: string (optional, <= 600)
+//    - createdAt: number (optional, immutable)
+//    - updatedAt: number (optional)
+//
+// 2. phraseProgress/{progressId} (ID: {uid}_{phraseId})
+//    - ownerId: string (required, immutable, == auth.uid)
+//    - phraseId: string (required, immutable, <= 80)
+//    - dayNumber: number (required, immutable, 1..30)
+//    - status: string (required, new|learning|weak|mastered)
+//    - attempts: number (required, 0..10000)
+//    - correctCount: number (required, 0..10000)
+//    - lastScore: number (optional, 0..100)
+//    - mistakeNote: string (optional, <= 250)
+//    - nextReviewAt: number (optional)
+//    - updatedAt: number (optional)
+//
+// 3. practiceSessions/{sessionId}
+//    - ownerId: string (required, immutable, == auth.uid)
+//    - dayNumber: number (required, 1..30)
+//    - topic: string (optional, <= 120)
+//    - mode: string (required, voice_lesson|roleplay|revision|quiz)
+//    - durationMinutes: number (required, 1..300)
+//    - practicedCount: number (optional, 0..500)
+//    - masteredCount: number (optional, 0..500)
+//    - weakPhrases: list (optional, <= 15)
+//    - teacherFeedback: string (optional, <= 400)
+//    - createdAt: number (required)
+//
+// 4. chatTurns/{turnId}
+//    - ownerId: string (required, immutable, == auth.uid)
+//    - dayNumber: number (required, 1..30)
+//    - role: string (required, user|assistant)
+//    - banglaText: string (required, <= 1500)
+//    - arabicHarakat: string (optional, <= 400)
+//    - arabicPlain: string (optional, <= 400)
+//    - banglaPronunciation: string (optional, <= 400)
+//    - banglaMeaning: string (optional, <= 400)
+//    - dialectNote: string (optional, <= 500)
+//    - engineMode: string (optional, gemini|builtin|user)
+//    - createdAt: number (required)
+//
+// Access Matrix:
+// - learnerProfiles/{uid}: get/delete by owner only; list denied; create/update by owner with schema validation and immutable ownerId/createdAt.
+// - phraseProgress/{progressId}: get/list/create/update/delete by owner only (resource.data.ownerId == request.auth.uid) with schema validation.
+// - practiceSessions/{sessionId}: get/list/create/delete by owner only; update denied (immutable log).
+// - chatTurns/{turnId}: get/list/create/delete by owner only; update denied (immutable history).
+// - All other paths: denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() <= 254 && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNumber(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptList(data, field, maxSize) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    function isValidLearnerProfile(data) {
+      return data.keys().hasAll(['ownerId', 'onboardingCompleted', 'currentDay', 'dailyMinutes'])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'email', 'onboardingCompleted',
+          'daysUntilTravel', 'dailyMinutes', 'preferredTimeSlot',
+          'arabicLevel', 'knownLanguages', 'focusScenarios',
+          'teacherStyle', 'speechSpeed', 'voiceComfort',
+          'mainChallenge', 'workContext', 'currentDay',
+          'totalPracticeMinutes', 'streakDays', 'lastStudyDate',
+          'confidenceScore', 'teacherMemory', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.onboardingCompleted is bool
+        && data.currentDay is number && data.currentDay >= 1 && data.currentDay <= 30
+        && data.dailyMinutes is number && data.dailyMinutes >= 5 && data.dailyMinutes <= 180
+        && isOptString(data, 'displayName', 80)
+        && (!('email' in data) || data.email == '' || isValidEmail(data.email))
+        && isOptNumber(data, 'daysUntilTravel', 0, 365)
+        && (!('preferredTimeSlot' in data) || data.preferredTimeSlot in ['morning', 'afternoon', 'evening', 'night'])
+        && (!('arabicLevel' in data) || data.arabicLevel in ['none', 'quran_reader', 'basic_words'])
+        && isOptList(data, 'knownLanguages', 10)
+        && isOptList(data, 'focusScenarios', 15)
+        && (!('teacherStyle' in data) || data.teacherStyle in ['gentle', 'structured', 'strict_revision'])
+        && (!('speechSpeed' in data) || data.speechSpeed in ['slow', 'normal', 'natural'])
+        && (!('voiceComfort' in data) || data.voiceComfort in ['voice_first', 'listen_then_speak', 'text_friendly'])
+        && isOptString(data, 'mainChallenge', 80)
+        && isOptString(data, 'workContext', 200)
+        && isOptNumber(data, 'totalPracticeMinutes', 0, 100000)
+        && isOptNumber(data, 'streakDays', 0, 5000)
+        && isOptString(data, 'lastStudyDate', 20)
+        && isOptNumber(data, 'confidenceScore', 0, 100)
+        && isOptString(data, 'teacherMemory', 600)
+        && isOptNumber(data, 'createdAt', 0, 9999999999999)
+        && isOptNumber(data, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidPhraseProgress(data) {
+      return data.keys().hasAll(['ownerId', 'phraseId', 'dayNumber', 'status', 'attempts', 'correctCount'])
+        && data.keys().hasOnly([
+          'ownerId', 'phraseId', 'dayNumber', 'status',
+          'attempts', 'correctCount', 'lastScore', 'mistakeNote',
+          'nextReviewAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.phraseId is string && data.phraseId.size() >= 1 && data.phraseId.size() <= 80
+        && data.dayNumber is number && data.dayNumber >= 1 && data.dayNumber <= 30
+        && data.status in ['new', 'learning', 'weak', 'mastered']
+        && data.attempts is number && data.attempts >= 0 && data.attempts <= 10000
+        && data.correctCount is number && data.correctCount >= 0 && data.correctCount <= 10000
+        && isOptNumber(data, 'lastScore', 0, 100)
+        && isOptString(data, 'mistakeNote', 250)
+        && isOptNumber(data, 'nextReviewAt', 0, 9999999999999)
+        && isOptNumber(data, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidPracticeSession(data) {
+      return data.keys().hasAll(['ownerId', 'dayNumber', 'mode', 'durationMinutes', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'dayNumber', 'topic', 'mode', 'durationMinutes',
+          'practicedCount', 'masteredCount', 'weakPhrases',
+          'teacherFeedback', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.dayNumber is number && data.dayNumber >= 1 && data.dayNumber <= 30
+        && isOptString(data, 'topic', 120)
+        && data.mode in ['voice_lesson', 'roleplay', 'revision', 'quiz']
+        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 300
+        && isOptNumber(data, 'practicedCount', 0, 500)
+        && isOptNumber(data, 'masteredCount', 0, 500)
+        && isOptList(data, 'weakPhrases', 15)
+        && isOptString(data, 'teacherFeedback', 400)
+        && data.createdAt is number && data.createdAt >= 0 && data.createdAt <= 9999999999999;
+    }
+
+    function isValidChatTurn(data) {
+      return data.keys().hasAll(['ownerId', 'dayNumber', 'role', 'banglaText', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'dayNumber', 'role', 'banglaText',
+          'arabicHarakat', 'arabicPlain', 'banglaPronunciation',
+          'banglaMeaning', 'dialectNote', 'engineMode', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.dayNumber is number && data.dayNumber >= 1 && data.dayNumber <= 30
+        && data.role in ['user', 'assistant']
+        && data.banglaText is string && data.banglaText.size() >= 1 && data.banglaText.size() <= 1500
+        && isOptString(data, 'arabicHarakat', 400)
+        && isOptString(data, 'arabicPlain', 400)
+        && isOptString(data, 'banglaPronunciation', 400)
+        && isOptString(data, 'banglaMeaning', 400)
+        && isOptString(data, 'dialectNote', 500)
+        && (!('engineMode' in data) || data.engineMode in ['gemini', 'builtin', 'user'])
+        && data.createdAt is number && data.createdAt >= 0 && data.createdAt <= 9999999999999;
+    }
+
+    match /learnerProfiles/{uid} {
+      allow get, delete: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && request.resource.data.ownerId == uid
+        && isValidLearnerProfile(request.resource.data);
+      allow update: if isOwner(uid)
+        && isValidLearnerProfile(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /phraseProgress/{progressId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && progressId == request.auth.uid + '_' + request.resource.data.phraseId
+        && isValidPhraseProgress(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidPhraseProgress(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'phraseId', 'dayNumber']);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /practiceSessions/{sessionId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidPracticeSession(request.resource.data);
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /chatTurns/{turnId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidChatTurn(request.resource.data);
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

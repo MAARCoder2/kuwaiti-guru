@@ -1,0 +1,294 @@
+import React, { useEffect, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { Mic, CalendarDays, RotateCcw, BarChart3, Flame } from 'lucide-react';
+import { auth, signOutUser, normalizeLocalhostUrl } from './lib/firebase';
+import {
+  getLearnerProfile,
+  saveLearnerProfile,
+  subscribePhraseProgress,
+  subscribeRecentSessions,
+} from './lib/store';
+import WelcomeScreen from './components/WelcomeScreen';
+import OnboardingWizard from './components/OnboardingWizard';
+import VoiceTeacherView from './components/VoiceTeacherView';
+import PlanView from './components/PlanView';
+import RevisionView from './components/RevisionView';
+import ProgressView from './components/ProgressView';
+import SettingsModal from './components/SettingsModal';
+
+const GEMINI_KEY_STORAGE = 'kuwaiti_guru_gemini_key_v1';
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [savingOnboarding, setSavingOnboarding] = useState(false);
+  const [editingProfile, setEditingProfile] = useState(false);
+
+  const [progressMap, setProgressMap] = useState({});
+  const [sessions, setSessions] = useState([]);
+  const [activeTab, setActiveTab] = useState('teacher'); // teacher | plan | revision | progress
+  const [activeDay, setActiveDay] = useState(1);
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [geminiKey, setGeminiKey] = useState(() => {
+    try {
+      return localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+
+  useEffect(() => {
+    normalizeLocalhostUrl();
+  }, []);
+
+  useEffect(() => {
+    let unsubProgress = null;
+    let unsubSessions = null;
+
+    const unsubAuth = onAuthStateChanged(auth, async (u) => {
+      unsubProgress?.();
+      unsubSessions?.();
+      unsubProgress = null;
+      unsubSessions = null;
+
+      setUser(u);
+      setAuthReady(true);
+
+      if (!u) {
+        setProfile(null);
+        setProgressMap({});
+        setSessions([]);
+        setEditingProfile(false);
+        return;
+      }
+
+      setProfileLoading(true);
+      try {
+        const p = await getLearnerProfile(u.uid);
+        setProfile(p);
+        if (p?.currentDay) {
+          setActiveDay(p.currentDay);
+        }
+      } catch (err) {
+        console.error('Failed to load learner profile:', err);
+      } finally {
+        setProfileLoading(false);
+      }
+
+      unsubProgress = subscribePhraseProgress(u.uid, (map) => {
+        setProgressMap(map);
+      });
+      unsubSessions = subscribeRecentSessions(u.uid, (list) => {
+        setSessions(list);
+      });
+    });
+
+    return () => {
+      unsubAuth();
+      unsubProgress?.();
+      unsubSessions?.();
+    };
+  }, []);
+
+  const handleSaveGeminiKey = (newKey) => {
+    setGeminiKey(newKey);
+    try {
+      if (newKey) localStorage.setItem(GEMINI_KEY_STORAGE, newKey);
+      else localStorage.removeItem(GEMINI_KEY_STORAGE);
+    } catch {}
+  };
+
+  const handleOnboardingComplete = async (formData) => {
+    if (!user?.uid) return;
+    setSavingOnboarding(true);
+    try {
+      const saved = await saveLearnerProfile(user.uid, {
+        ...formData,
+        email: user.email || '',
+        onboardingCompleted: true,
+      });
+      setProfile(saved);
+      setActiveDay(saved.currentDay || 1);
+      setEditingProfile(false);
+      setActiveTab('teacher');
+    } catch (err) {
+      console.error('Failed to save profile:', err);
+    } finally {
+      setSavingOnboarding(false);
+    }
+  };
+
+  const weakCount = Object.values(progressMap).filter((p) => p.status === 'weak' || p.status === 'learning').length;
+
+  if (!authReady || (user && profileLoading)) {
+    return (
+      <div className="min-h-screen bg-[#FBF9F4] flex flex-col items-center justify-center gap-3">
+        <div className="w-12 h-12 rounded-2xl bg-[#0D5C4B] flex items-center justify-center animate-pulse">
+          <Mic className="w-6 h-6 text-white" />
+        </div>
+        <p className="text-sm font-semibold text-[#4F635E]">কুয়েতি গুরু লোড হচ্ছে...</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <WelcomeScreen />;
+  }
+
+  if (!profile?.onboardingCompleted || editingProfile) {
+    return (
+      <OnboardingWizard
+        user={user}
+        initialProfile={profile}
+        onComplete={handleOnboardingComplete}
+        saving={savingOnboarding}
+        isEditing={editingProfile}
+        onCancel={() => setEditingProfile(false)}
+      />
+    );
+  }
+
+  const tabs = [
+    { id: 'teacher', label: 'ক্লাস', icon: Mic },
+    { id: 'plan', label: '৩০ দিন', icon: CalendarDays },
+    { id: 'revision', label: 'রিভিশন', icon: RotateCcw, badge: weakCount },
+    { id: 'progress', label: 'অগ্রগতি', icon: BarChart3 },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#FBF9F4] flex flex-col">
+      {/* Top App Bar */}
+      <header className="sticky top-0 z-30 bg-[#FBF9F4]/92 backdrop-blur-md border-b border-[#E8E2D5]">
+        <div className="max-w-4xl mx-auto px-4 h-15 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#0D5C4B] flex items-center justify-center">
+              <Mic className="w-4 h-4 text-white" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-[#0D5C4B] leading-tight">কুয়েতি গুরু</h1>
+              <p className="text-[11px] text-[#4F635E] leading-tight">স্বাগতম, {profile.displayName}</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Desktop nav */}
+            <nav className="hidden sm:flex items-center gap-1 bg-[#EFEAE0] p-1 rounded-xl">
+              {tabs.map((t) => {
+                const Icon = t.icon;
+                const active = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => setActiveTab(t.id)}
+                    className={`relative px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                      active ? 'bg-white text-[#0D5C4B] shadow-sm' : 'text-[#4F635E] hover:text-[#1A2624]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {t.label}
+                    {t.badge > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-[#C84B4B] text-white text-[10px]">
+                        {t.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="px-2.5 py-1 rounded-full bg-[#FDF3DC] border border-[#F0D9A3] text-[#9A6814] text-xs font-bold flex items-center gap-1">
+              <Flame className="w-3.5 h-3.5" />
+              {profile.streakDays || 0}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-4xl mx-auto w-full px-4 pt-4 pb-24 sm:pb-8">
+        {activeTab === 'teacher' && (
+          <VoiceTeacherView
+            user={user}
+            profile={profile}
+            progressMap={progressMap}
+            activeDay={activeDay}
+            onChangeDay={setActiveDay}
+            onProfileUpdate={setProfile}
+            geminiKey={geminiKey}
+            onOpenSettings={() => setShowSettings(true)}
+          />
+        )}
+        {activeTab === 'plan' && (
+          <PlanView
+            progressMap={progressMap}
+            currentDay={profile.currentDay || 1}
+            onSelectDay={(d) => {
+              setActiveDay(d);
+              setActiveTab('teacher');
+            }}
+          />
+        )}
+        {activeTab === 'revision' && (
+          <RevisionView
+            user={user}
+            progressMap={progressMap}
+            onOpenDay={(d) => {
+              setActiveDay(d);
+              setActiveTab('teacher');
+            }}
+          />
+        )}
+        {activeTab === 'progress' && (
+          <ProgressView
+            user={user}
+            profile={profile}
+            progressMap={progressMap}
+            sessions={sessions}
+            geminiKey={geminiKey}
+            onEditProfile={() => setEditingProfile(true)}
+            onOpenSettings={() => setShowSettings(true)}
+            onSignOut={signOutUser}
+          />
+        )}
+      </main>
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="sm:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E6E0D3] px-2 pt-1.5 pb-2">
+        <div className="grid grid-cols-4 gap-1">
+          {tabs.map((t) => {
+            const Icon = t.icon;
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setActiveTab(t.id)}
+                className={`relative py-2 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+                  active ? 'text-[#0D5C4B] bg-[#0D5C4B]/8' : 'text-[#5D6E6A]'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="text-[11px] font-bold">{t.label}</span>
+                {t.badge > 0 && (
+                  <span className="absolute top-1 right-4 min-w-[16px] h-4 px-1 rounded-full bg-[#C84B4B] text-white text-[10px] font-bold flex items-center justify-center">
+                    {t.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {showSettings && (
+        <SettingsModal
+          geminiKey={geminiKey}
+          onSave={handleSaveGeminiKey}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+    </div>
+  );
+}
