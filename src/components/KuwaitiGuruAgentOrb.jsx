@@ -138,6 +138,7 @@ export function KuwaitiGuruAgentOrb({
         onPointerDown={onPressStart ? handlePointerDown : undefined}
         onPointerUp={onPressEnd ? handlePointerUp : undefined}
         onPointerCancel={onPressCancel || onPressEnd ? handlePointerCancel : undefined}
+        onLostPointerCapture={onPressCancel || onPressEnd ? handlePointerCancel : undefined}
         onClick={onPressStart ? undefined : onClick}
         onContextMenu={(e) => e.preventDefault()}
         onDragStart={(e) => e.preventDefault()}

@@ -1,10 +1,337 @@
-// Unified Press-and-Hold MediaRecorder + Mobile-Safe Chunked TTS
-// Zero SpeechRecognition lock on Android Chrome!
+// Unified Press-and-Hold MediaRecorder + Zero-Leak Mic Registry + Gemini Native TTS (PCM/WAV)
+// + Mobile-Safe Local speechSynthesis Fallback
 
 let activeSpeechToken = 0;
 let activeWatchdogTimer = null;
 let cachedVoices = [];
 let voicesListenerAttached = false;
+
+// ---------- Centralized Global Microphone Leak Prevention ----------
+const activeMicStreams = new Set();
+const activeAudioContexts = new Set();
+const activeRecorders = new Set();
+const activeRafIds = new Set();
+const activeMaxTimers = new Set();
+
+function registerStream(stream) {
+  if (stream) activeMicStreams.add(stream);
+}
+
+function unregisterStream(stream) {
+  if (stream) activeMicStreams.delete(stream);
+}
+
+/**
+ * Guarantees Android/iOS/Desktop microphone hardware indicator turns OFF immediately.
+ * Safe to call repeatedly from pointerup, pointercancel, lostpointercapture,
+ * closeAgentMode, visibilitychange, pagehide, beforeunload, and React unmount.
+ */
+export function releaseAllMicrophoneResources() {
+  for (const timer of activeMaxTimers) {
+    try {
+      clearTimeout(timer);
+    } catch {}
+  }
+  activeMaxTimers.clear();
+
+  for (const raf of activeRafIds) {
+    try {
+      cancelAnimationFrame(raf);
+    } catch {}
+  }
+  activeRafIds.clear();
+
+  for (const rec of activeRecorders) {
+    try {
+      if (rec.state !== 'inactive') {
+        rec.onstop = null;
+        rec.stop();
+      }
+    } catch {}
+  }
+  activeRecorders.clear();
+
+  for (const stream of activeMicStreams) {
+    try {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {}
+      });
+    } catch {}
+  }
+  activeMicStreams.clear();
+
+  for (const ctx of activeAudioContexts) {
+    try {
+      if (ctx.state !== 'closed') {
+        ctx.close().catch(() => {});
+      }
+    } catch {}
+  }
+  activeAudioContexts.clear();
+}
+
+export function getActiveMicResourceCount() {
+  return (
+    activeMicStreams.size +
+    activeAudioContexts.size +
+    activeRecorders.size +
+    activeRafIds.size +
+    activeMaxTimers.size
+  );
+}
+
+// ---------- Single Reusable HTMLAudioElement + In-Memory WAV Cache ----------
+let sharedAudioEl = null;
+let audioUnlocked = false;
+const audioUrlCache = new Map(); // key -> objectUrl
+const MAX_CACHE_ENTRIES = 60;
+
+// Tiny 44-byte + 2-byte silent WAV for synchronous autoplay unlock on Opera Mobile / Chrome Android / iOS
+const SILENT_WAV_DATA_URL =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+function getSharedAudio() {
+  if (typeof window === 'undefined' || typeof window.Audio === 'undefined') return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new window.Audio();
+    sharedAudioEl.preload = 'auto';
+    sharedAudioEl.playsInline = true;
+    try {
+      sharedAudioEl.setAttribute('playsinline', 'true');
+      sharedAudioEl.setAttribute('webkit-playsinline', 'true');
+    } catch {}
+  }
+  return sharedAudioEl;
+}
+
+/**
+ * Call synchronously inside user gesture (onPointerUp / tap) so Opera Mobile, Chrome Android,
+ * and iOS Safari allow async Gemini Native TTS playback right after API response arrives.
+ */
+export function unlockAudioPlayback() {
+  unlockSpeechSynthesis();
+  const audio = getSharedAudio();
+  if (!audio || audioUnlocked) return;
+  try {
+    audio.muted = true;
+    audio.src = SILENT_WAV_DATA_URL;
+    const p = audio.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.muted = false;
+        audioUnlocked = true;
+      }).catch(() => {
+        audio.muted = false;
+      });
+    } else {
+      audio.muted = false;
+      audioUnlocked = true;
+    }
+  } catch {
+    if (audio) audio.muted = false;
+  }
+}
+
+function base64ToUint8Array(base64) {
+  const clean = String(base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function parseSampleRateFromMime(mimeType, fallback = 24000) {
+  const match = String(mimeType || '').match(/rate=(\d{4,6})/i);
+  const parsed = match ? Number(match[1]) : fallback;
+  return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000 ? parsed : fallback;
+}
+
+function hasRiffWaveHeader(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  return (
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x41 && // A
+    bytes[10] === 0x56 && // V
+    bytes[11] === 0x45 // E
+  );
+}
+
+/**
+ * Converts Gemini TTS base64 audio into a browser-playable WAV Blob URL.
+ * Automatically detects whether Gemini already returned a WAV file (e.g., gemini-3.8-*-tts)
+ * or raw 16-bit mono PCM (e.g., gemini-2.5-flash-preview-tts) so headers are NEVER double-prepended!
+ */
+export function pcmOrWavBase64ToUrl(base64, mimeType = 'audio/L16;codec=pcm;rate=24000') {
+  const bytes = base64ToUint8Array(base64);
+  const lowerMime = String(mimeType || '').toLowerCase();
+
+  if (lowerMime.includes('wav') || hasRiffWaveHeader(bytes)) {
+    const blob = new Blob([bytes], { type: 'audio/wav' });
+    return URL.createObjectURL(blob);
+  }
+
+  // Build standard 44-byte RIFF/WAVE header for mono 16-bit signed little-endian PCM
+  const sampleRate = parseSampleRateFromMime(mimeType, 24000);
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = bytes.byteLength;
+
+  const wavBuffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(wavBuffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  new Uint8Array(wavBuffer, 44).set(bytes);
+  const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+  return URL.createObjectURL(blob);
+}
+
+export function getCachedAudioUrl(key) {
+  if (!key) return '';
+  return audioUrlCache.get(key) || '';
+}
+
+function isUrlStillReferenced(targetUrl) {
+  for (const val of audioUrlCache.values()) {
+    if (val === targetUrl) return true;
+  }
+  return false;
+}
+
+export function setCachedAudioUrl(key, url) {
+  if (!key || !url) return;
+  const previous = audioUrlCache.get(key);
+  audioUrlCache.set(key, url);
+  if (previous && previous !== url && !isUrlStillReferenced(previous)) {
+    try {
+      URL.revokeObjectURL(previous);
+    } catch {}
+  }
+  // Evict oldest entry if cache grows past limit
+  if (audioUrlCache.size > MAX_CACHE_ENTRIES) {
+    const firstKey = audioUrlCache.keys().next().value;
+    if (firstKey && firstKey !== key) {
+      const oldUrl = audioUrlCache.get(firstKey);
+      audioUrlCache.delete(firstKey);
+      if (oldUrl && !isUrlStillReferenced(oldUrl)) {
+        try {
+          URL.revokeObjectURL(oldUrl);
+        } catch {}
+      }
+    }
+  }
+}
+
+export function revokeAllCachedAudioUrls() {
+  const uniqueUrls = new Set(audioUrlCache.values());
+  audioUrlCache.clear();
+  for (const url of uniqueUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  }
+}
+
+export function playAudioUrl(url, { playbackRate = 1.0, onStart, onEnd, onError } = {}) {
+  const audio = getSharedAudio();
+  if (!audio || !url) {
+    if (onError) onError(new Error('Audio element unavailable'));
+    return false;
+  }
+
+  stopSpeaking();
+  const token = activeSpeechToken;
+
+  let finished = false;
+  const cleanupListeners = () => {
+    audio.onended = null;
+    audio.onerror = null;
+    audio.onplay = null;
+  };
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearWatchdog();
+    cleanupListeners();
+    if (token === activeSpeechToken && onEnd) onEnd();
+  };
+
+  audio.muted = false;
+  audio.src = url;
+  const safeRate = Math.max(0.5, Math.min(1.5, Number(playbackRate) || 1.0));
+  audio.defaultPlaybackRate = safeRate;
+  audio.playbackRate = safeRate;
+  try {
+    audio.preservesPitch = true;
+    audio.mozPreservesPitch = true;
+    audio.webkitPreservesPitch = true;
+  } catch {}
+
+  audio.onplay = () => {
+    if (token === activeSpeechToken && onStart) onStart();
+  };
+  audio.onended = finish;
+  audio.onerror = (e) => {
+    if (finished) return;
+    finished = true;
+    clearWatchdog();
+    cleanupListeners();
+    if (token === activeSpeechToken) {
+      if (onError) onError(e);
+      else if (onEnd) onEnd();
+    }
+  };
+
+  // Watchdog safety timer (max 45s) in case mobile browser misses onended
+  activeWatchdogTimer = setTimeout(finish, 45000);
+
+  const playPromise = audio.play();
+  if (playPromise && typeof playPromise.catch === 'function') {
+    playPromise.catch((err) => {
+      if (finished) return;
+      finished = true;
+      clearWatchdog();
+      cleanupListeners();
+      if (token === activeSpeechToken) {
+        if (onError) onError(err);
+        else if (onEnd) onEnd();
+      }
+    });
+  }
+  return true;
+}
+
+// ---------- Mobile-Safe Local speechSynthesis Fallback ----------
 
 function clearWatchdog() {
   if (activeWatchdogTimer) {
@@ -72,7 +399,6 @@ export function hasBanglaVoice() {
   return Boolean(pickVoice('bn'));
 }
 
-// Call synchronously inside user gesture (onPointerUp / tap) to unlock mobile Chrome/Safari speechSynthesis
 export function unlockSpeechSynthesis() {
   if (typeof window === 'undefined' || !window.speechSynthesis) return;
   ensureVoicesListener();
@@ -84,12 +410,18 @@ export function unlockSpeechSynthesis() {
       silent.rate = 10;
       window.speechSynthesis.speak(silent);
     }
-  } catch {
-    // Ignore autoplay unlock errors safely
-  }
+  } catch {}
 }
 
-// Split long Bangla replies into <180-character sentence chunks so Android Chrome never cuts off at ~15s
+// Strip Arabic script from Bangla fallback text so bn-BD TTS never stalls on silent gaps mid-sentence
+export function stripArabicForBanglaTts(text = '') {
+  return String(text)
+    .replace(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+/g, ' ')
+    .replace(/[()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function splitIntoChunks(text, maxLen = 175) {
   const clean = String(text || '')
     .replace(/[*_`#]/g, '')
@@ -106,7 +438,6 @@ export function splitIntoChunks(text, maxLen = 175) {
     const part = s.trim();
     if (!part) continue;
     if (part.length > maxLen) {
-      // Flush current buffer, then split oversized sentence by spaces/commas
       if (buf) {
         chunks.push(buf);
         buf = '';
@@ -179,14 +510,11 @@ export function speakText(text, { lang = 'ar-KW', rate = 0.85, onEnd, cancel = t
     return false;
   }
   if (cancel) {
-    clearWatchdog();
-    activeSpeechToken += 1;
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
+    stopSpeaking();
   }
   const token = activeSpeechToken;
-  const chunks = splitIntoChunks(text, 175);
+  const cleanText = lang.startsWith('bn') ? stripArabicForBanglaTts(text) : text;
+  const chunks = splitIntoChunks(cleanText, 175);
   if (!chunks.length) {
     if (onEnd) onEnd();
     return false;
@@ -208,23 +536,21 @@ export function speakText(text, { lang = 'ar-KW', rate = 0.85, onEnd, cancel = t
   return true;
 }
 
-// Smoothly speak chunked Bangla teacher reply (if Bangla voice exists) followed by Kuwaiti Arabic sentence
+// Local TTS fallback (strips Arabic from Bangla text so zero awkward blank pauses occur)
 export function speakTutorTurn({ banglaText, arabicPlain, arabicRate = 0.82, onStart, onEnd }) {
   if (typeof window === 'undefined' || !window.speechSynthesis) {
     if (onEnd) onEnd();
     return { playedBangla: false, playedArabic: false };
   }
   ensureVoicesListener();
-  clearWatchdog();
-  activeSpeechToken += 1;
+  stopSpeaking();
   const token = activeSpeechToken;
   try {
-    window.speechSynthesis.cancel();
     window.speechSynthesis.resume?.();
   } catch {}
 
   const bnVoice = pickVoice('bn');
-  const bnChunks = bnVoice ? splitIntoChunks(banglaText, 175) : [];
+  const bnChunks = bnVoice ? splitIntoChunks(stripArabicForBanglaTts(banglaText), 175) : [];
   const cleanAr = String(arabicPlain || '').trim();
 
   if (!bnChunks.length && !cleanAr) {
@@ -251,7 +577,7 @@ export function speakTutorTurn({ banglaText, arabicPlain, arabicRate = 0.82, onS
           if (token === activeSpeechToken && onEnd) onEnd();
         },
       });
-    }, 200);
+    }, 180);
   };
 
   if (bnChunks.length > 0) {
@@ -277,6 +603,14 @@ export function speakTutorTurn({ banglaText, arabicPlain, arabicRate = 0.82, onS
 export function stopSpeaking() {
   clearWatchdog();
   activeSpeechToken += 1;
+  if (sharedAudioEl) {
+    try {
+      sharedAudioEl.pause();
+      sharedAudioEl.onended = null;
+      sharedAudioEl.onerror = null;
+      sharedAudioEl.onplay = null;
+    } catch {}
+  }
   if (typeof window !== 'undefined' && window.speechSynthesis) {
     try {
       window.speechSynthesis.cancel();
@@ -298,9 +632,7 @@ export async function checkMicPermission() {
       if (status?.state === 'granted') return 'granted';
       if (status?.state === 'denied') return 'denied';
     }
-  } catch {
-    // iOS Safari may throw on permissions.query('microphone')
-  }
+  } catch {}
   try {
     if (localStorage.getItem(MIC_HINT_KEY) === '1') return 'granted';
   } catch {}
@@ -314,13 +646,18 @@ export async function requestMicPermission() {
   let warmStream = null;
   try {
     warmStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    registerStream(warmStream);
     warmStream.getTracks().forEach((t) => t.stop());
+    unregisterStream(warmStream);
     try {
       localStorage.setItem(MIC_HINT_KEY, '1');
     } catch {}
     return { ok: true, state: 'granted' };
   } catch (err) {
-    if (warmStream) warmStream.getTracks().forEach((t) => t.stop());
+    if (warmStream) {
+      warmStream.getTracks().forEach((t) => t.stop());
+      unregisterStream(warmStream);
+    }
     const name = err?.name || '';
     if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
       try {
@@ -332,7 +669,7 @@ export async function requestMicPermission() {
   }
 }
 
-// ---------- Unified Press-and-Hold MediaRecorder ----------
+// ---------- Unified Zero-Leak Press-and-Hold MediaRecorder ----------
 
 function pickBestAudioMimeType() {
   if (typeof window === 'undefined' || typeof window.MediaRecorder === 'undefined') {
@@ -377,8 +714,9 @@ export function isAudioRecordingSupported() {
 }
 
 /**
- * Unified Push-to-Talk (Press & Hold) recorder using ONE single MediaStream for both
- * recording and live Orb wave reactivity. No auto-silence cutoff — user controls exact duration.
+ * Push-to-Talk recorder with strict zero-leak hardware lifecycle.
+ * Stream, AudioContext, RAF, and timer are registered globally so releaseAllMicrophoneResources()
+ * instantly turns off the Android/iOS green mic indicator from any lifecycle hook.
  */
 export function createAudioRecorder({
   onLevel,
@@ -403,24 +741,38 @@ export function createAudioRecorder({
   const releaseHardware = () => {
     if (released) return;
     released = true;
+
     if (maxTimer) {
       clearTimeout(maxTimer);
+      activeMaxTimers.delete(maxTimer);
       maxTimer = null;
     }
     if (rafId) {
       cancelAnimationFrame(rafId);
+      activeRafIds.delete(rafId);
       rafId = 0;
+    }
+    if (mediaRecorder) {
+      activeRecorders.delete(mediaRecorder);
     }
     if (stream) {
       try {
-        stream.getTracks().forEach((track) => track.stop());
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {}
+        });
       } catch {}
+      unregisterStream(stream);
       stream = null;
     }
     if (audioCtx) {
       try {
-        audioCtx.close();
+        if (audioCtx.state !== 'closed') {
+          audioCtx.close().catch(() => {});
+        }
       } catch {}
+      activeAudioContexts.delete(audioCtx);
       audioCtx = null;
     }
     analyser = null;
@@ -443,6 +795,7 @@ export function createAudioRecorder({
           autoGainControl: true,
         },
       });
+      registerStream(stream);
       try {
         localStorage.setItem(MIC_HINT_KEY, '1');
       } catch {}
@@ -450,6 +803,12 @@ export function createAudioRecorder({
       releaseHardware();
       if (onError) onError(err);
       throw err;
+    }
+
+    // If cancelled externally while awaiting getUserMedia, release immediately!
+    if (released) {
+      releaseHardware();
+      return;
     }
 
     chosenMimeType = pickBestAudioMimeType();
@@ -468,6 +827,7 @@ export function createAudioRecorder({
         chosenMimeType = mediaRecorder.mimeType || '';
       }
     }
+    activeRecorders.add(mediaRecorder);
 
     chunks = [];
     hasSpoken = false;
@@ -484,11 +844,11 @@ export function createAudioRecorder({
       if (onError) onError(event?.error || new Error('MediaRecorder error'));
     };
 
-    // Connect same MediaStream to AudioContext + AnalyserNode for live Orb reactivity
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (AudioCtx) {
       try {
         audioCtx = new AudioCtx();
+        activeAudioContexts.add(audioCtx);
         if (audioCtx.state === 'suspended') {
           audioCtx.resume().catch(() => {});
         }
@@ -510,17 +870,19 @@ export function createAudioRecorder({
           if (rms > speechThreshold) hasSpoken = true;
           const normalized = Math.min(1, Math.max(0.15, rms * 6.5));
           if (onLevel) onLevel(normalized);
+          if (rafId) activeRafIds.delete(rafId);
           rafId = requestAnimationFrame(tick);
+          activeRafIds.add(rafId);
         };
         rafId = requestAnimationFrame(tick);
-      } catch {
-        // Organic sine animation inside KuwaitiGuruAgentOrb still works cleanly
-      }
+        activeRafIds.add(rafId);
+      } catch {}
     }
 
     maxTimer = setTimeout(() => {
       if (!released && onMaxDuration) onMaxDuration();
     }, maxDurationMs);
+    activeMaxTimers.add(maxTimer);
 
     mediaRecorder.start(200);
   };
@@ -538,9 +900,14 @@ export function createAudioRecorder({
         return;
       }
 
+      const rec = mediaRecorder;
+      let done = false;
       const finalize = async () => {
+        if (done) return;
+        done = true;
         const rawBlob = new Blob(chunks, { type: recordedMime });
         chunks = [];
+        // Immediately release mic hardware BEFORE encoding/API wait!
         releaseHardware();
         if (rawBlob.size === 0) {
           resolve({ base64: '', mimeType: recordedMime, durationMs, hasSpoken });
@@ -554,10 +921,16 @@ export function createAudioRecorder({
         }
       };
 
-      mediaRecorder.addEventListener('stop', finalize, { once: true });
+      rec.addEventListener('stop', finalize, { once: true });
+      // Release safety timer: guarantee mic turns off within 150ms even if onstop delays
+      const safetyStop = setTimeout(finalize, 140);
+      activeMaxTimers.add(safetyStop);
+
       try {
-        mediaRecorder.stop();
+        rec.stop();
       } catch {
+        clearTimeout(safetyStop);
+        activeMaxTimers.delete(safetyStop);
         finalize();
       }
     });
@@ -567,13 +940,16 @@ export function createAudioRecorder({
 
   const cancel = () => {
     chunks = [];
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    if (mediaRecorder) {
       try {
-        mediaRecorder.onstop = null;
-        mediaRecorder.stop();
+        if (mediaRecorder.state !== 'inactive') {
+          mediaRecorder.onstop = null;
+          mediaRecorder.stop();
+        }
       } catch {}
+      activeRecorders.delete(mediaRecorder);
+      mediaRecorder = null;
     }
-    mediaRecorder = null;
     releaseHardware();
   };
 

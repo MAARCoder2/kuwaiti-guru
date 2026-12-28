@@ -33,6 +33,7 @@ export function AgentModeOverlay({
   banglaSubtitle = '',
   banglaTextForReplay = '',
   hasBanglaTts = true,
+  voiceEngineMode = '', // 'gemini' | 'local' | 'quota' | ''
   liveTranscript = '',
   noticeMessage = '',
   errorMessage = '',
@@ -50,6 +51,14 @@ export function AgentModeOverlay({
   if (!isOpen) return null;
 
   const needsMicSetup = state === 'idle' && micStatus !== 'granted' && errorType !== 'missing_key';
+  const voiceBadgeText =
+    voiceEngineMode === 'gemini'
+      ? 'উস্তাদ AI ভয়েস'
+      : voiceEngineMode === 'quota'
+      ? 'লোকাল ভয়েস (কোটা লিমিট)'
+      : voiceEngineMode === 'local'
+      ? 'লোকাল ভয়েস'
+      : '';
 
   return (
     <div
@@ -59,11 +68,22 @@ export function AgentModeOverlay({
       aria-label="উস্তাদ কুয়েতি এজেন্ট মোড"
     >
       {/* Top Bar */}
-      <div className="w-full max-w-md flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="w-full max-w-md flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-[#0D5B4B]/10 text-[#0D5B4B]">
             উস্তাদ কুয়েতি • এজেন্ট মোড
           </span>
+          {voiceBadgeText && (
+            <span
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                voiceEngineMode === 'gemini'
+                  ? 'bg-[#2ED8A7]/18 text-[#094438]'
+                  : 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
+              }`}
+            >
+              {voiceBadgeText}
+            </span>
+          )}
         </div>
         <button
           type="button"
