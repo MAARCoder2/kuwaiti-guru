@@ -3,19 +3,29 @@ import {
   Mic,
   MicOff,
   Volume2,
+  VolumeX,
   Send,
   CheckCircle2,
   RotateCcw,
   Sparkles,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Flag,
   KeyRound,
   AlertCircle,
+  BookOpen,
 } from 'lucide-react';
 import { getDayLesson } from '../data/curriculum';
-import { speakText, stopSpeaking, isSpeechRecognitionSupported, createRecognizer } from '../lib/voice';
+import {
+  speakText,
+  speakTutorTurn,
+  stopSpeaking,
+  isSpeechRecognitionSupported,
+  createRecognizer,
+} from '../lib/voice';
 import { askTeacher } from '../lib/teacherEngine';
 import {
   loadRecentChatTurns,
@@ -39,14 +49,18 @@ export default function VoiceTeacherView({
 }) {
   const lesson = getDayLesson(activeDay);
   const [phraseIdx, setPhraseIdx] = useState(0);
+  const [showLessonCard, setShowLessonCard] = useState(false);
   const [mode, setMode] = useState('voice_lesson'); // voice_lesson | roleplay | revision
   const [turns, setTurns] = useState([]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
-  const [micLang, setMicLang] = useState('ar-KW'); // ar-KW | bn-BD
+  const [micLang, setMicLang] = useState('bn-BD'); // bn-BD default so learner can speak freely in Bangla!
+  const [autoSpeak, setAutoSpeak] = useState(true);
   const [micError, setMicError] = useState('');
-  const [engineBadge, setEngineBadge] = useState(geminiKey ? 'gemini' : 'builtin');
+  const [engineStatus, setEngineStatus] = useState(
+    geminiKey ? { mode: 'gemini', model: '', error: '' } : { mode: 'builtin', model: '', error: '' }
+  );
   const [sessionSeconds, setSessionSeconds] = useState(0);
   const [practicedCount, setPracticedCount] = useState(0);
   const [sessionSavedMsg, setSessionSavedMsg] = useState('');
@@ -57,7 +71,17 @@ export default function VoiceTeacherView({
   const currentPhrase = lesson.phrases[phraseIdx] || lesson.phrases[0];
   const phraseStatus = progressMap[currentPhrase?.id]?.status || 'new';
 
-  // Reset phrase index when day changes & load persistent turns
+  useEffect(() => {
+    setEngineStatus((prev) =>
+      geminiKey
+        ? prev.mode === 'gemini'
+          ? prev
+          : { mode: 'gemini', model: prev.model || '', error: '' }
+        : { mode: 'builtin', model: '', error: '' }
+    );
+  }, [geminiKey]);
+
+  // Load persistent conversation history (day-scoped with warm welcome if empty)
   useEffect(() => {
     setPhraseIdx(0);
     setSessionSavedMsg('');
@@ -67,18 +91,22 @@ export default function VoiceTeacherView({
         if (loaded.length > 0) {
           setTurns(loaded);
         } else {
+          const name = profile?.displayName || 'বন্ধু';
           setTurns([
             {
               id: 'welcome_' + activeDay,
               role: 'assistant',
-              banglaText: `আসসালামু আলাইকুম ${profile?.displayName || 'বন্ধু'}! আজকের দিন ${lesson.day}: "${lesson.titleBn}"। ${
-                profile?.teacherMemory ? `আমার মনে আছে: ${profile.teacherMemory} ` : ''
-              }প্রথমে নিচের বাক্যটির "শুনুন" বাটনে ক্লিক করো, তারপর মাইক দিয়ে আমার সাথে বলো!`,
+              banglaText: `আসসালামু আলাইকুম ${name}! আমি তোমার উস্তাদ কুয়েতি। কোনো মুখস্থ পরীক্ষা নয় — আমার সাথে ঠিক একজন আসল মানুষের মতো কথা বলো! বাংলায় যেকোনো প্রশ্ন, সমস্যা বা ভয় জানাতে পারো, অথবা বলো "আমাকে একটা দরকারি কুয়েতি বাক্য শেখান" — আমি শব্দে শব্দে অর্থ ভেঙে বুঝিয়ে দেব।`,
               arabicHarakat: lesson.phrases[0].arabicHarakat,
               arabicPlain: lesson.phrases[0].arabicPlain,
               banglaPronunciation: lesson.phrases[0].banglaPronunciation,
               banglaMeaning: lesson.phrases[0].banglaMeaning,
               dialectNote: lesson.phrases[0].dialectNote,
+              followUpSuggestions: [
+                'আমাকে একটা দরকারি বাক্য শেখান ও শব্দে শব্দে অর্থ বলুন',
+                'দোকানে গিয়ে কীভাবে দাম কমাব?',
+                'চলো বাজারে রোলপ্লে করি!',
+              ],
               engineMode: 'builtin',
             },
           ]);
@@ -87,7 +115,6 @@ export default function VoiceTeacherView({
       .catch(() => {});
   }, [activeDay, user?.uid]);
 
-  // Session practice timer
   useEffect(() => {
     const id = setInterval(() => setSessionSeconds((s) => s + 1), 1000);
     return () => clearInterval(id);
@@ -114,10 +141,21 @@ export default function VoiceTeacherView({
     return `${m}:${String(s).padStart(2, '0')}`;
   };
 
-  const handleListen = (text, slow = false) => {
+  const getArabicRate = (slow = false) => {
+    if (slow) return 0.56;
+    if (profile?.speechSpeed === 'slow') return 0.72;
+    if (profile?.speechSpeed === 'natural') return 0.94;
+    return 0.82;
+  };
+
+  const handleListenArabic = (text, slow = false) => {
     if (!text) return;
-    const baseRate = profile?.speechSpeed === 'slow' ? 0.72 : profile?.speechSpeed === 'natural' ? 0.96 : 0.84;
-    speakText(text, { lang: 'ar-KW', rate: slow ? 0.56 : baseRate });
+    speakText(text, { lang: 'ar-KW', rate: getArabicRate(slow) });
+  };
+
+  const handleListenBangla = (text) => {
+    if (!text) return;
+    speakText(String(text).slice(0, 320), { lang: 'bn-BD', rate: 0.96 });
   };
 
   const handleSendMessage = async (overrideText) => {
@@ -127,15 +165,18 @@ export default function VoiceTeacherView({
     setMicError('');
     setSending(true);
     setPracticedCount((c) => c + 1);
+    stopSpeaking();
 
     const userTurn = {
+      id: 'u_' + Date.now(),
       role: 'user',
       dayNumber: activeDay,
       banglaText: text,
       engineMode: 'user',
       createdAt: Date.now(),
     };
-    setTurns((prev) => [...prev, userTurn]);
+    const nextTurns = [...turns, userTurn];
+    setTurns(nextTurns);
     saveChatTurn(user.uid, userTurn).catch(() => {});
 
     try {
@@ -146,7 +187,7 @@ export default function VoiceTeacherView({
         dayNumber: activeDay,
         phraseId: currentPhrase.id,
         mode,
-        recentTurns: turns.slice(-6).map((t) => ({
+        recentTurns: turns.slice(-10).map((t) => ({
           role: t.role,
           banglaText: t.banglaText,
           arabicHarakat: t.arabicHarakat || '',
@@ -154,26 +195,43 @@ export default function VoiceTeacherView({
         geminiKey,
       });
 
-      setEngineBadge(data.mode || 'builtin');
+      if (data.mode === 'gemini') {
+        setEngineStatus({ mode: 'gemini', model: data.model || '', error: '' });
+      } else {
+        setEngineStatus({ mode: 'builtin', model: '', error: data.geminiError || '' });
+      }
 
       const assistantTurn = {
+        id: 'a_' + Date.now(),
         role: 'assistant',
         dayNumber: activeDay,
-        banglaText: data.banglaReply || 'চমৎকার চেষ্টা!',
-        arabicHarakat: data.arabicHarakat || currentPhrase.arabicHarakat,
-        arabicPlain: data.arabicPlain || currentPhrase.arabicPlain,
-        banglaPronunciation: data.banglaPronunciation || currentPhrase.banglaPronunciation,
-        banglaMeaning: data.banglaMeaning || currentPhrase.banglaMeaning,
-        dialectNote: data.dialectNote || currentPhrase.dialectNote,
-        followUpPrompt: data.followUpPrompt || '',
-        phraseEvaluation: data.phraseEvaluation || null,
+        banglaText: data.banglaReply || 'চলো আবার চেষ্টা করি!',
+        arabicHarakat: data.arabicHarakat || '',
+        arabicPlain: data.arabicPlain || '',
+        banglaPronunciation: data.banglaPronunciation || '',
+        banglaMeaning: data.banglaMeaning || '',
+        wordBreakdown: Array.isArray(data.wordBreakdown) ? data.wordBreakdown : [],
+        dialectNote: data.dialectNote || '',
+        followUpSuggestions: Array.isArray(data.followUpSuggestions) ? data.followUpSuggestions : [],
         engineMode: data.mode || 'builtin',
         createdAt: Date.now(),
       };
       setTurns((prev) => [...prev, assistantTurn]);
-      saveChatTurn(user.uid, assistantTurn).catch(() => {});
 
-      // Save phrase mastery evaluation
+      // Persist readable word-by-word notes inside banglaText so Firestore schema stays untouched
+      const persistText =
+        assistantTurn.wordBreakdown.length > 0
+          ? `${assistantTurn.banglaText}\n\nশব্দার্থ: ${assistantTurn.wordBreakdown
+              .map((w) => `${w.ar} (${w.bn}) = ${w.meaning}`)
+              .join(' | ')}`.slice(0, 1440)
+          : assistantTurn.banglaText;
+
+      saveChatTurn(user.uid, {
+        ...assistantTurn,
+        banglaText: persistText,
+      }).catch(() => {});
+
+      // Quietly track progress when Gemini evaluated the learner
       if (data.phraseEvaluation?.status) {
         await upsertPhraseProgress(user.uid, {
           phraseId: currentPhrase.id,
@@ -183,12 +241,8 @@ export default function VoiceTeacherView({
           mistakeNote: data.phraseEvaluation.mistakeNote || '',
           existing: progressMap[currentPhrase.id],
         });
-        if (data.phraseEvaluation.status === 'mastered') {
-          setPhraseIdx((idx) => (idx < lesson.phrases.length - 1 ? idx + 1 : idx));
-        }
       }
 
-      // Save teacher memory note so future sessions remember today's progress!
       if (data.teacherMemoryNote) {
         const updatedProfile = await saveLearnerProfile(user.uid, {
           teacherMemory: String(data.teacherMemoryNote).slice(0, 580),
@@ -196,16 +250,20 @@ export default function VoiceTeacherView({
         onProfileUpdate?.({ ...profile, ...updatedProfile });
       }
 
-      // Auto-speak the Kuwaiti Arabic sentence gently
-      if (assistantTurn.arabicPlain) {
-        handleListen(assistantTurn.arabicPlain, false);
+      if (autoSpeak) {
+        speakTutorTurn({
+          banglaText: assistantTurn.banglaText,
+          arabicPlain: assistantTurn.arabicPlain,
+          arabicRate: getArabicRate(false),
+        });
       }
     } catch (err) {
       setTurns((prev) => [
         ...prev,
         {
+          id: 'err_' + Date.now(),
           role: 'assistant',
-          banglaText: 'দুঃখিত, সংযোগে একটু সমস্যা হয়েছে। আবার চেষ্টা করো বা সরাসরি নিচের বাটন দিয়ে প্র্যাকটিস করো।',
+          banglaText: 'দুঃখিত, এই মুহূর্তে উত্তর আনতে পারিনি। আবার একটু চেষ্টা করো।',
           engineMode: 'builtin',
         },
       ]);
@@ -264,8 +322,7 @@ export default function VoiceTeacherView({
     if (!user?.uid) return;
     setPracticedCount((c) => c + 1);
     const score = status === 'mastered' ? 92 : 40;
-    const mistakeNote =
-      status === 'weak' ? `"${currentPhrase.banglaPronunciation}" আবার রিভিশন দরকার।` : '';
+    const mistakeNote = status === 'weak' ? `"${currentPhrase.banglaPronunciation}" আবার রিভিশন দরকার।` : '';
     await upsertPhraseProgress(user.uid, {
       phraseId: currentPhrase.id,
       dayNumber: activeDay,
@@ -303,8 +360,14 @@ export default function VoiceTeacherView({
 
     const newStreak = computeUpdatedStreak(profile?.lastStudyDate, profile?.streakDays || 0);
     const allMastered = Object.values(progressMap).filter((p) => p.status === 'mastered').length;
-    const newConfidence = Math.min(100, Math.max(profile?.confidenceScore || 12, Math.round(12 + (allMastered / 120) * 88)));
-    const nextDay = masteredToday >= 3 && activeDay === (profile?.currentDay || 1) && activeDay < 30 ? activeDay + 1 : profile?.currentDay || activeDay;
+    const newConfidence = Math.min(
+      100,
+      Math.max(profile?.confidenceScore || 12, Math.round(12 + (allMastered / 120) * 88))
+    );
+    const nextDay =
+      masteredToday >= 3 && activeDay === (profile?.currentDay || 1) && activeDay < 30
+        ? activeDay + 1
+        : profile?.currentDay || activeDay;
 
     const updated = await saveLearnerProfile(user.uid, {
       totalPracticeMinutes: (profile?.totalPracticeMinutes || 0) + durationMin,
@@ -312,7 +375,10 @@ export default function VoiceTeacherView({
       lastStudyDate: getTodayISO(),
       confidenceScore: newConfidence,
       currentDay: nextDay,
-      teacherMemory: `সর্বশেষ দিন ${activeDay} (${lesson.titleBn}) ${durationMin} মিনিট অনুশীলন করেছে। মোট ${allMastered}টি বাক্য পারদর্শী।`.slice(0, 580),
+      teacherMemory: `সর্বশেষ দিন ${activeDay} (${lesson.titleBn}) ${durationMin} মিনিট অনুশীলন করেছে। মোট ${allMastered}টি বাক্য পারদর্শী।`.slice(
+        0,
+        580
+      ),
     });
     onProfileUpdate?.({ ...profile, ...updated });
     setSessionSeconds(0);
@@ -323,56 +389,66 @@ export default function VoiceTeacherView({
     );
   };
 
+  const lastAssistant = [...turns].reverse().find((t) => t.role === 'assistant');
+  const suggestionChips =
+    lastAssistant?.followUpSuggestions?.length > 0
+      ? lastAssistant.followUpSuggestions
+      : [
+          'আমাকে একটা দরকারি বাক্য শেখান ও শব্দে শব্দে অর্থ বলুন',
+          'দোকানে গিয়ে কীভাবে দাম কমাব?',
+          'আমার উচ্চারণে ভয় লাগছে, সাহায্য করুন',
+          'চলো বাজারে রোলপ্লে করি!',
+        ];
+
   return (
-    <div className="space-y-4 pb-6">
-      {/* Top Lesson Banner */}
-      <div className="bg-[#0D5C4B] text-white rounded-3xl p-4 sm:p-5 shadow-sm">
-        <div className="flex items-start justify-between gap-2 flex-wrap">
-          <div>
-            <div className="flex items-center gap-2 mb-1">
-              <span className="px-2.5 py-0.5 rounded-full bg-white/15 text-xs font-bold">
-                দিন {lesson.day} / ৩০
+    <div className="space-y-3 pb-4">
+      {/* Compact Header Banner */}
+      <div className="bg-[#0D5C4B] text-white rounded-3xl px-4 py-3.5 shadow-sm space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded-full bg-white/15 text-[11px] font-bold">
+                দিন {lesson.day}/৩০
               </span>
-              <span className="inline-flex items-center gap-1 text-xs text-white/85">
-                <Clock className="w-3.5 h-3.5" />
-                {formatTimer(sessionSeconds)} / {profile?.dailyMinutes || 20} মি.
+              <span className="inline-flex items-center gap-1 text-[11px] text-white/85">
+                <Clock className="w-3 h-3" />
+                {formatTimer(sessionSeconds)}
               </span>
             </div>
-            <h2 className="text-xl font-bold leading-tight">{lesson.titleBn}</h2>
-            <p className="text-xs text-white/80 mt-0.5">{lesson.subtitleBn}</p>
+            <h2 className="text-base sm:text-lg font-bold truncate mt-0.5">{lesson.titleBn}</h2>
           </div>
-          <div className="flex items-center gap-1.5">
+
+          <div className="flex items-center gap-1 shrink-0">
             <button
               onClick={() => onChangeDay(Math.max(1, activeDay - 1))}
               disabled={activeDay <= 1}
-              className="w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+              className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center disabled:opacity-35 cursor-pointer"
               aria-label="আগের দিন"
             >
-              <ChevronLeft className="w-5 h-5" />
+              <ChevronLeft className="w-4 h-4" />
             </button>
             <button
               onClick={() => onChangeDay(Math.min(30, activeDay + 1))}
               disabled={activeDay >= 30}
-              className="w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+              className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center disabled:opacity-35 cursor-pointer"
               aria-label="পরের দিন"
             >
-              <ChevronRight className="w-5 h-5" />
+              <ChevronRight className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Mode Switcher */}
-        <div className="mt-4 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex gap-1.5">
             {[
-              { id: 'voice_lesson', label: 'ভয়েস ক্লাস' },
+              { id: 'voice_lesson', label: 'মুক্ত কথা' },
               { id: 'roleplay', label: 'রোলপ্লে' },
               { id: 'revision', label: 'রিভিশন' },
             ].map((m) => (
               <button
                 key={m.id}
                 onClick={() => setMode(m.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                className={`px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer ${
                   mode === m.id ? 'bg-[#E5B95C] text-[#1A2624]' : 'bg-white/12 text-white hover:bg-white/20'
                 }`}
               >
@@ -380,25 +456,66 @@ export default function VoiceTeacherView({
               </button>
             ))}
           </div>
-          <button
-            onClick={onOpenSettings}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white/12 hover:bg-white/20 text-[11px] font-semibold cursor-pointer"
-          >
-            {engineBadge === 'gemini' ? (
-              <>
-                <Sparkles className="w-3 h-3 text-[#E5B95C]" /> Gemini AI সক্রিয়
-              </>
-            ) : (
-              <>
-                <KeyRound className="w-3 h-3 text-[#E5B95C]" /> স্মার্ট টিউটর (Gemini কী যোগ)
-              </>
-            )}
-          </button>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setAutoSpeak((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold cursor-pointer ${
+                autoSpeak ? 'bg-white/22 text-white' : 'bg-white/10 text-white/70'
+              }`}
+              title="অটো ভয়েস"
+            >
+              {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              {autoSpeak ? 'ভয়েস অন' : 'মিউট'}
+            </button>
+            <button
+              onClick={onOpenSettings}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold cursor-pointer ${
+                engineStatus.error
+                  ? 'bg-[#C84B4B] text-white'
+                  : engineStatus.mode === 'gemini'
+                  ? 'bg-[#1D9A78] text-white'
+                  : 'bg-white/15 text-white'
+              }`}
+            >
+              {engineStatus.error ? (
+                <>
+                  <AlertCircle className="w-3 h-3" /> AI এরর — ঠিক করুন
+                </>
+              ) : engineStatus.mode === 'gemini' ? (
+                <>
+                  <Sparkles className="w-3 h-3 text-[#FFE08A]" /> Gemini লাইভ
+                </>
+              ) : (
+                <>
+                  <KeyRound className="w-3 h-3 text-[#FFE08A]" /> AI কী যোগ করুন
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
+      {/* Explicit Gemini Error Banner (NEVER silently hide API failures!) */}
+      {engineStatus.error && (
+        <div className="bg-[#FDECEC] border border-[#F5C2C2] text-[#9E2A2B] px-4 py-3 rounded-2xl text-xs flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              <strong>Gemini AI কাজ করছে না:</strong> {engineStatus.error}
+            </span>
+          </div>
+          <button
+            onClick={onOpenSettings}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-[#9E2A2B] text-white font-bold cursor-pointer"
+          >
+            টেস্ট করুন
+          </button>
+        </div>
+      )}
+
       {sessionSavedMsg && (
-        <div className="bg-[#EBF7F3] border border-[#B5DFD2] text-[#0D5C4B] px-4 py-3 rounded-2xl text-sm font-semibold flex items-center justify-between">
+        <div className="bg-[#EBF7F3] border border-[#B5DFD2] text-[#0D5C4B] px-4 py-2.5 rounded-2xl text-sm font-semibold flex items-center justify-between">
           <span>{sessionSavedMsg}</span>
           <button onClick={() => setSessionSavedMsg('')} className="text-xs underline cursor-pointer">
             বন্ধ
@@ -406,168 +523,220 @@ export default function VoiceTeacherView({
         </div>
       )}
 
-      {/* Active Target Phrase Card (Harakat-focused!) */}
-      <div className="bg-white rounded-3xl p-5 border border-[#E6E0D3] shadow-sm">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-1.5">
-            {lesson.phrases.map((p, idx) => {
-              const st = progressMap[p.id]?.status;
-              return (
-                <button
-                  key={p.id}
-                  onClick={() => setPhraseIdx(idx)}
-                  className={`h-2.5 rounded-full transition-all cursor-pointer ${
-                    idx === phraseIdx ? 'w-7 bg-[#0D5C4B]' : 'w-2.5'
-                  } ${
-                    idx !== phraseIdx
-                      ? st === 'mastered'
-                        ? 'bg-[#1D9A78]'
-                        : st === 'weak'
-                        ? 'bg-[#C84B4B]'
-                        : 'bg-[#DDD6C6]'
-                      : ''
-                  }`}
-                  title={p.banglaPronunciation}
-                />
-              );
-            })}
-          </div>
-          <span
-            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-              phraseStatus === 'mastered'
-                ? 'bg-[#E3F5EE] text-[#0D5C4B]'
-                : phraseStatus === 'weak'
-                ? 'bg-[#FDECEC] text-[#A83232]'
-                : phraseStatus === 'learning'
-                ? 'bg-[#FEF6E6] text-[#9A6814]'
-                : 'bg-[#F1ECE0] text-[#5C6A67]'
-            }`}
-          >
-            {phraseStatus === 'mastered'
-              ? 'পারদর্শী ✓'
-              : phraseStatus === 'weak'
-              ? 'রিভিশন দরকার'
-              : phraseStatus === 'learning'
-              ? 'শিখছি'
-              : `বাক্য ${phraseIdx + 1}/${lesson.phrases.length}`}
+      {/* Collapsible Lesson Phrase Reference Strip */}
+      <div className="bg-white rounded-2xl border border-[#E6E0D3] overflow-hidden">
+        <button
+          onClick={() => setShowLessonCard((v) => !v)}
+          className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-bold text-[#0D5C4B] hover:bg-[#FBF9F4] cursor-pointer"
+        >
+          <span className="flex items-center gap-1.5 truncate">
+            <BookOpen className="w-4 h-4 shrink-0" />
+            আজকের পাঠের বাক্য ({phraseIdx + 1}/{lesson.phrases.length}): {currentPhrase.banglaPronunciation}
           </span>
-        </div>
+          {showLessonCard ? <ChevronUp className="w-4 h-4 shrink-0" /> : <ChevronDown className="w-4 h-4 shrink-0" />}
+        </button>
 
-        <div className="text-center py-2">
-          <p className="font-arabic text-3xl sm:text-4xl font-bold text-[#0D5C4B] leading-relaxed">
-            {currentPhrase.arabicHarakat}
-          </p>
-          <p className="text-lg font-bold text-[#1A2624] mt-1">{currentPhrase.banglaPronunciation}</p>
-          <p className="text-sm text-[#4F635E]">{currentPhrase.banglaMeaning}</p>
-        </div>
+        {showLessonCard && (
+          <div className="px-4 pb-4 pt-1 border-t border-[#F0EAE0] space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                {lesson.phrases.map((p, idx) => {
+                  const st = progressMap[p.id]?.status;
+                  return (
+                    <button
+                      key={p.id}
+                      onClick={() => setPhraseIdx(idx)}
+                      className={`h-2.5 rounded-full transition-all cursor-pointer ${
+                        idx === phraseIdx ? 'w-7 bg-[#0D5C4B]' : 'w-2.5'
+                      } ${
+                        idx !== phraseIdx
+                          ? st === 'mastered'
+                            ? 'bg-[#1D9A78]'
+                            : st === 'weak'
+                            ? 'bg-[#C84B4B]'
+                            : 'bg-[#DDD6C6]'
+                          : ''
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <span className="text-[11px] font-bold text-[#4F635E]">
+                {phraseStatus === 'mastered' ? 'পারদর্শী ✓' : phraseStatus === 'weak' ? 'রিভিশন দরকার' : 'নতুন'}
+              </span>
+            </div>
 
-        <div className="mt-3 px-3.5 py-2 rounded-xl bg-[#FDF7E9] border border-[#F0DFB7] text-xs text-[#7C5511]">
-          <strong className="font-bold">কুয়েতি টিপস:</strong> {currentPhrase.dialectNote}
-        </div>
+            <div className="text-center">
+              <p className="font-arabic text-2xl sm:text-3xl font-bold text-[#0D5C4B]">
+                {currentPhrase.arabicHarakat}
+              </p>
+              <p className="text-base font-bold text-[#1A2624]">{currentPhrase.banglaPronunciation}</p>
+              <p className="text-xs text-[#4F635E]">{currentPhrase.banglaMeaning}</p>
+            </div>
 
-        {/* Audio & Mastery Buttons */}
-        <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <button
-            onClick={() => handleListen(currentPhrase.arabicPlain, false)}
-            className="min-h-[44px] rounded-xl bg-[#0D5C4B] text-white text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-[#0A4A3C] cursor-pointer"
-          >
-            <Volume2 className="w-4 h-4" /> শুনুন
-          </button>
-          <button
-            onClick={() => handleListen(currentPhrase.arabicPlain, true)}
-            className="min-h-[44px] rounded-xl bg-[#F4F0E6] text-[#1A2624] text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-[#E7E1D3] cursor-pointer"
-          >
-            <Volume2 className="w-4 h-4" /> ধীরে শুনুন
-          </button>
-          <button
-            onClick={() => handleSelfMark('mastered')}
-            className="min-h-[44px] rounded-xl bg-[#E3F5EE] text-[#0D5C4B] border border-[#B7E1D1] text-sm font-bold flex items-center justify-center gap-1.5 hover:bg-[#D2EFE4] cursor-pointer"
-          >
-            <CheckCircle2 className="w-4 h-4" /> পারি
-          </button>
-          <button
-            onClick={() => handleSelfMark('weak')}
-            className="min-h-[44px] rounded-xl bg-[#FDECEC] text-[#A83232] border border-[#F5C7C7] text-sm font-bold flex items-center justify-center gap-1.5 hover:bg-[#FBDADA] cursor-pointer"
-          >
-            <RotateCcw className="w-4 h-4" /> আবার পড়ব
-          </button>
-        </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                onClick={() => handleListenArabic(currentPhrase.arabicPlain, false)}
+                className="py-2 rounded-xl bg-[#0D5C4B] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> শুনুন
+              </button>
+              <button
+                onClick={() => handleListenArabic(currentPhrase.arabicPlain, true)}
+                className="py-2 rounded-xl bg-[#F4F0E6] text-[#1A2624] text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> ধীরে
+              </button>
+              <button
+                onClick={() => handleSelfMark('mastered')}
+                className="py-2 rounded-xl bg-[#E3F5EE] text-[#0D5C4B] text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" /> পারি
+              </button>
+              <button
+                onClick={() => handleSelfMark('weak')}
+                className="py-2 rounded-xl bg-[#FDECEC] text-[#A83232] text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> আবার
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Teacher Conversation Area */}
+      {/* Main Real Conversation Classroom */}
       <div className="bg-white rounded-3xl border border-[#E6E0D3] shadow-sm overflow-hidden flex flex-col">
-        <div className="px-4 py-3 border-b border-[#EFEAE0] bg-[#FBF9F4] flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-full bg-[#0D5C4B] text-white flex items-center justify-center text-xs font-bold">
+        <div className="px-4 py-2.5 border-b border-[#EFEAE0] bg-[#FBF9F4] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="relative w-8 h-8 rounded-full bg-[#0D5C4B] text-white flex items-center justify-center text-xs font-bold shrink-0">
               উ
+              <span
+                className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#FBF9F4] ${
+                  engineStatus.mode === 'gemini' && !engineStatus.error ? 'bg-[#22C55E]' : 'bg-[#F59E0B]'
+                }`}
+              />
             </div>
-            <div>
+            <div className="min-w-0">
               <p className="text-sm font-bold text-[#1A2624] leading-tight">উস্তাদ কুয়েতি</p>
-              <p className="text-[11px] text-[#4F635E] leading-tight">
-                {mode === 'roleplay' ? lesson.roleplayGoal : 'তোমার ব্যক্তিগত ভয়েস শিক্ষক'}
+              <p className="text-[11px] text-[#4F635E] leading-tight truncate">
+                {engineStatus.mode === 'gemini' && !engineStatus.error
+                  ? `সরাসরি কথা চলছে${engineStatus.model ? ` · ${engineStatus.model}` : ''}`
+                  : mode === 'roleplay'
+                  ? lesson.roleplayGoal
+                  : 'তোমার ব্যক্তিগত কুয়েতি শিক্ষক'}
               </p>
             </div>
           </div>
           <button
             onClick={handleCompleteSession}
-            className="px-3 py-1.5 rounded-xl bg-[#C58B2A]/12 text-[#8F6116] text-xs font-bold flex items-center gap-1 hover:bg-[#C58B2A]/20 cursor-pointer"
+            className="shrink-0 px-3 py-1.5 rounded-xl bg-[#C58B2A]/12 text-[#8F6116] text-xs font-bold flex items-center gap-1 hover:bg-[#C58B2A]/20 cursor-pointer"
           >
-            <Flag className="w-3.5 h-3.5" /> সেশন সেভ
+            <Flag className="w-3.5 h-3.5" /> সেভ
           </button>
         </div>
 
-        <div className="p-4 space-y-3 max-h-[340px] overflow-y-auto">
+        {/* Spacious Chat Feed */}
+        <div className="p-4 space-y-3.5 min-h-[300px] max-h-[52vh] overflow-y-auto">
           {turns.map((t, i) => (
             <div key={t.id || i} className={`flex ${t.role === 'user' ? 'justify-end' : 'justify-start'}`}>
               <div
-                className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                className={`max-w-[92%] sm:max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
                   t.role === 'user'
                     ? 'bg-[#0D5C4B] text-white rounded-br-sm'
-                    : 'bg-[#F5F1E8] text-[#1A2624] rounded-bl-sm border border-[#E7E0D1]'
+                    : 'bg-[#F6F2E9] text-[#1A2624] rounded-bl-sm border border-[#E7E0D1]'
                 }`}
               >
-                <p>{t.banglaText}</p>
+                <p className="whitespace-pre-line">{t.banglaText}</p>
+
+                {/* Kuwaiti Phrase Card inside Tutor Reply */}
                 {t.role === 'assistant' && t.arabicHarakat && (
-                  <div className="mt-2 pt-2 border-t border-[#E1D9C8] flex items-center justify-between gap-2">
-                    <div>
-                      <p className="font-arabic text-xl font-bold text-[#0D5C4B]">{t.arabicHarakat}</p>
-                      <p className="text-xs font-semibold text-[#1A2624]">{t.banglaPronunciation}</p>
+                  <div className="mt-2.5 p-3 rounded-xl bg-white border border-[#E4DCCC] space-y-2">
+                    <div className="text-center">
+                      <p className="font-arabic text-2xl font-bold text-[#0D5C4B] leading-relaxed">
+                        {t.arabicHarakat}
+                      </p>
+                      {t.banglaPronunciation && (
+                        <p className="text-sm font-bold text-[#1A2624] mt-0.5">{t.banglaPronunciation}</p>
+                      )}
+                      {t.banglaMeaning && <p className="text-xs text-[#4F635E]">{t.banglaMeaning}</p>}
                     </div>
-                    <button
-                      onClick={() => handleListen(t.arabicPlain || t.arabicHarakat, false)}
-                      className="w-9 h-9 rounded-full bg-white border border-[#D8D1C2] text-[#0D5C4B] flex items-center justify-center shrink-0 hover:bg-[#EBF7F3] cursor-pointer"
-                      aria-label="উচ্চারণ শুনুন"
-                    >
-                      <Volume2 className="w-4 h-4" />
-                    </button>
+
+                    {/* Word-by-Word Tappable Breakdown */}
+                    {Array.isArray(t.wordBreakdown) && t.wordBreakdown.length > 0 && (
+                      <div className="pt-2 border-t border-[#F0EAE0]">
+                        <p className="text-[11px] font-bold text-[#7C5511] mb-1.5">
+                          শব্দে শব্দে অর্থ (যেকোনো শব্দে ট্যাপ করে উচ্চারণ শুনুন):
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {t.wordBreakdown.map((w, wi) => (
+                            <button
+                              key={wi}
+                              type="button"
+                              onClick={() => handleListenArabic(w.arPlain || w.ar, true)}
+                              className="px-2.5 py-1.5 rounded-xl bg-[#FBF9F4] border border-[#E1D9C8] hover:border-[#0D5C4B] text-left transition cursor-pointer"
+                            >
+                              <span className="font-arabic text-base font-bold text-[#0D5C4B] block leading-snug">
+                                {w.ar}
+                              </span>
+                              <span className="text-[11px] font-semibold text-[#1A2624] block leading-tight">
+                                {w.bn}
+                              </span>
+                              <span className="text-[10px] text-[#4F635E] block leading-tight">{w.meaning}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Audio Controls */}
+                    <div className="flex items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleListenArabic(t.arabicPlain || t.arabicHarakat, false)}
+                        className="px-3 py-1.5 rounded-xl bg-[#0D5C4B] text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" /> আরবি শুনুন
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleListenArabic(t.arabicPlain || t.arabicHarakat, true)}
+                        className="px-3 py-1.5 rounded-xl bg-[#F3EFE6] text-[#1A2624] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" /> ধীরে
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleListenBangla(t.banglaText)}
+                        className="px-3 py-1.5 rounded-xl bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" /> বাংলা
+                      </button>
+                    </div>
                   </div>
                 )}
-                {t.phraseEvaluation?.status && (
-                  <div className="mt-1.5 text-[11px] font-bold text-[#0D5C4B]">
-                    মূল্যায়ন: {t.phraseEvaluation.status === 'mastered' ? 'দারুণ পারদর্শী' : t.phraseEvaluation.status === 'learning' ? 'ভালো চেষ্টা, কাছাকাছি' : 'আরেকবার অনুশীলন দরকার'} ({t.phraseEvaluation.score || 0}%)
-                  </div>
+
+                {t.role === 'assistant' && t.dialectNote && (
+                  <p className="mt-2 text-xs text-[#7C5511] bg-[#FDF7E9] border border-[#F0DFB7] px-2.5 py-1.5 rounded-xl">
+                    <strong>টিপস:</strong> {t.dialectNote}
+                  </p>
                 )}
               </div>
             </div>
           ))}
+
           {sending && (
             <div className="flex justify-start">
-              <div className="bg-[#F5F1E8] text-[#4F635E] px-4 py-2.5 rounded-2xl text-xs font-semibold animate-pulse">
-                উস্তাদ ভাবছেন...
+              <div className="bg-[#F6F2E9] text-[#4F635E] px-4 py-2.5 rounded-2xl text-xs font-semibold animate-pulse">
+                উস্তাদ কুয়েতি উত্তর লিখছেন...
               </div>
             </div>
           )}
           <div ref={chatEndRef} />
         </div>
 
-        {/* Quick Prompts */}
-        <div className="px-4 pt-2 flex gap-1.5 overflow-x-auto no-scrollbar">
-          {[
-            'শুরু করি',
-            'আমি বুঝিনি, ধীরে বলুন',
-            currentPhrase.banglaPronunciation,
-            'পরের বাক্য শেখান',
-          ].map((chip) => (
+        {/* Context-Aware Natural Suggestions */}
+        <div className="px-3.5 pt-2 flex gap-1.5 overflow-x-auto no-scrollbar">
+          {suggestionChips.map((chip) => (
             <button
               key={chip}
               onClick={() => handleSendMessage(chip)}
@@ -580,57 +749,71 @@ export default function VoiceTeacherView({
         </div>
 
         {micError && (
-          <div className="mx-4 mt-2 flex items-center gap-1.5 text-xs text-[#A83232] bg-[#FDECEC] px-3 py-2 rounded-xl">
+          <div className="mx-3.5 mt-2 flex items-center gap-1.5 text-xs text-[#A83232] bg-[#FDECEC] px-3 py-2 rounded-xl">
             <AlertCircle className="w-3.5 h-3.5 shrink-0" />
             <span>{micError}</span>
           </div>
         )}
 
-        {/* Voice & Text Input Bar */}
-        <div className="p-3 sm:p-4 space-y-2.5">
+        {/* Spacious Two-Row Mobile Composer */}
+        <div className="p-3 sm:p-4 space-y-2 border-t border-[#F2ECE0] mt-2">
           <div className="flex items-center gap-2">
-            <div className="flex rounded-xl bg-[#F3EFE6] p-0.5 text-[11px] font-bold shrink-0">
-              <button
-                onClick={() => setMicLang('ar-KW')}
-                className={`px-2.5 py-1.5 rounded-lg cursor-pointer transition ${
-                  micLang === 'ar-KW' ? 'bg-[#0D5C4B] text-white' : 'text-[#4F635E]'
-                }`}
-              >
-                আরবি
-              </button>
-              <button
-                onClick={() => setMicLang('bn-BD')}
-                className={`px-2.5 py-1.5 rounded-lg cursor-pointer transition ${
-                  micLang === 'bn-BD' ? 'bg-[#0D5C4B] text-white' : 'text-[#4F635E]'
-                }`}
-              >
-                বাংলা
-              </button>
-            </div>
             <input
               type="text"
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
-              placeholder={listening ? 'শুনছি... এখন বলুন' : 'বাংলা বা কুয়েতিতে লিখুন...'}
-              className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-[#D8D1C2] bg-[#FBF9F4] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C4B]/30 focus:border-[#0D5C4B]"
+              placeholder={
+                listening
+                  ? micLang === 'bn-BD'
+                    ? 'শুনছি... বাংলায় বলুন'
+                    : 'শুনছি... আরবিতে বলুন'
+                  : 'বাংলায় প্রশ্ন, সমস্যা বা যেকোনো বাক্য লিখুন...'
+              }
+              className="flex-1 min-w-0 px-4 py-3 rounded-2xl border border-[#D8D1C2] bg-[#FBF9F4] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C4B]/30 focus:border-[#0D5C4B]"
             />
-            <button
-              onClick={toggleMic}
-              className={`relative w-12 h-12 rounded-full flex items-center justify-center shrink-0 transition cursor-pointer ${
-                listening ? 'bg-[#C84B4B] text-white mic-pulse' : 'bg-[#0D5C4B] text-white hover:bg-[#0A4A3C]'
-              }`}
-              aria-label={listening ? 'রেকর্ডিং বন্ধ করুন' : 'ভয়েস বলুন'}
-            >
-              {listening ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-            </button>
             <button
               onClick={() => handleSendMessage()}
               disabled={sending || !inputText.trim()}
-              className="w-11 h-11 rounded-xl bg-[#C58B2A] text-white flex items-center justify-center shrink-0 hover:bg-[#AE7921] disabled:opacity-40 cursor-pointer"
+              className="w-11 h-11 rounded-2xl bg-[#C58B2A] text-white flex items-center justify-center shrink-0 hover:bg-[#AE7921] disabled:opacity-40 cursor-pointer"
               aria-label="পাঠান"
             >
               <Send className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-bold text-[#4F635E]">মাইক:</span>
+              <div className="flex rounded-xl bg-[#F3EFE6] p-0.5 text-xs font-bold">
+                <button
+                  onClick={() => setMicLang('bn-BD')}
+                  className={`px-3 py-1 rounded-lg cursor-pointer transition ${
+                    micLang === 'bn-BD' ? 'bg-[#0D5C4B] text-white' : 'text-[#4F635E]'
+                  }`}
+                >
+                  বাংলা
+                </button>
+                <button
+                  onClick={() => setMicLang('ar-KW')}
+                  className={`px-3 py-1 rounded-lg cursor-pointer transition ${
+                    micLang === 'ar-KW' ? 'bg-[#0D5C4B] text-white' : 'text-[#4F635E]'
+                  }`}
+                >
+                  আরবি
+                </button>
+              </div>
+            </div>
+
+            <button
+              onClick={toggleMic}
+              className={`relative px-5 py-2.5 rounded-full font-bold text-sm flex items-center gap-2 transition cursor-pointer shadow-sm ${
+                listening ? 'bg-[#C84B4B] text-white mic-pulse' : 'bg-[#0D5C4B] text-white hover:bg-[#0A4A3C]'
+              }`}
+              aria-label={listening ? 'রেকর্ডিং বন্ধ করুন' : 'ভয়েসে কথা বলুন'}
+            >
+              {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              {listening ? 'থামান' : 'কথা বলুন'}
             </button>
           </div>
         </div>

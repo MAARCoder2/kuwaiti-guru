@@ -170,12 +170,15 @@ export async function saveChatTurn(uid, turn) {
 export async function loadRecentChatTurns(uid, dayNumber) {
   const path = 'chatTurns';
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(40));
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(150));
     const snap = await getDocs(q);
     const all = [];
     snap.forEach((d) => all.push({ id: d.id, ...d.data() }));
     all.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-    return dayNumber ? all.filter((t) => t.dayNumber === Number(dayNumber)).slice(-16) : all.slice(-20);
+    if (dayNumber) {
+      return all.filter((t) => t.dayNumber === Number(dayNumber)).slice(-30);
+    }
+    return all.slice(-30);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
     return [];

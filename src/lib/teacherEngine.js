@@ -1,314 +1,458 @@
-import { CURRICULUM, getDayLesson, getPhraseById } from '../data/curriculum';
+import { getDayLesson, getPhraseById } from '../data/curriculum';
 
-function normalizeText(str = '') {
-  return String(str)
-    .toLowerCase()
-    .replace(/[\u064B-\u065F\u0670]/g, '')
-    .replace(/[.,!?؟،:;'"()\-]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+const PREFERRED_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-2.0-flash',
+];
 
-function similarityScore(input, targets) {
-  const cleanIn = normalizeText(input);
-  if (!cleanIn) return 0;
-  let best = 0;
-  for (const t of targets) {
-    const cleanT = normalizeText(t);
-    if (!cleanT) continue;
-    if (cleanIn === cleanT) return 100;
-    if (cleanIn.includes(cleanT) || cleanT.includes(cleanIn)) {
-      const ratio = Math.min(cleanIn.length, cleanT.length) / Math.max(cleanIn.length, cleanT.length);
-      best = Math.max(best, Math.round(72 + ratio * 28));
-    }
-    const inTokens = new Set(cleanIn.split(' ').filter(Boolean));
-    const tTokens = cleanT.split(' ').filter(Boolean);
-    if (tTokens.length > 0) {
-      let hit = 0;
-      for (const tok of tTokens) {
-        if (inTokens.has(tok)) hit += 1;
-        else {
-          for (const it of inTokens) {
-            if (it.length >= 3 && tok.length >= 3 && (it.startsWith(tok.slice(0, 3)) || tok.startsWith(it.slice(0, 3)))) {
-              hit += 0.6;
-              break;
-            }
-          }
-        }
-      }
-      best = Math.max(best, Math.round((hit / tTokens.length) * 95));
-    }
+const MODEL_CACHE_KEY = 'kuwaiti_guru_active_model_v2';
+
+function getCachedModel() {
+  try {
+    return localStorage.getItem(MODEL_CACHE_KEY) || '';
+  } catch {
+    return '';
   }
-  return Math.min(100, best);
 }
 
-function buildTeacherSystemPrompt({ profile, dayLesson, currentPhrase, weakList, masteredCount, recentTurns, mode }) {
+function setCachedModel(model) {
+  try {
+    if (model) localStorage.setItem(MODEL_CACHE_KEY, model);
+    else localStorage.removeItem(MODEL_CACHE_KEY);
+  } catch {}
+}
+
+function buildGeminiHeaders(apiKey) {
+  return {
+    'Content-Type': 'application/json',
+    'x-goog-api-key': apiKey,
+  };
+}
+
+// Auto-discover available generateContent Gemini models for this exact API key
+export async function discoverModels(apiKey) {
+  const cleanKey = String(apiKey || '').trim();
+  if (!cleanKey) return [];
+  try {
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': cleanKey },
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 180)}`);
+    }
+    const data = await resp.json();
+    const all = Array.isArray(data?.models) ? data.models : [];
+    const usable = all
+      .filter(
+        (m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          /gemini/i.test(m.name || '') &&
+          !/embedding|imagen|veo|tts|audio|live|computer-use|robotics|deep-research|nano/i.test(m.name || '')
+      )
+      .map((m) => String(m.name).replace(/^models\//, ''));
+
+    // Sort preferred models first, then other flash/hydrogen models
+    const ranked = [];
+    for (const pref of PREFERRED_MODELS) {
+      if (usable.includes(pref)) ranked.push(pref);
+    }
+    for (const m of usable) {
+      if (!ranked.includes(m) && /flash|hydrogen|lite/i.test(m)) ranked.push(m);
+    }
+    for (const m of usable) {
+      if (!ranked.includes(m)) ranked.push(m);
+    }
+    return ranked;
+  } catch (err) {
+    console.warn('Model discovery failed:', err.message);
+    throw err;
+  }
+}
+
+export async function testGeminiKey(apiKey) {
+  const cleanKey = String(apiKey || '').trim();
+  if (!cleanKey) {
+    return { ok: false, error: 'কোনো API Key দেওয়া হয়নি।' };
+  }
+  try {
+    const models = await discoverModels(cleanKey);
+    const candidates = models.length ? models.slice(0, 4) : PREFERRED_MODELS.slice(0, 4);
+
+    let lastErr = '';
+    for (const model of candidates) {
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: buildGeminiHeaders(cleanKey),
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: 'Say OK in one word.' }] }],
+              generationConfig: { maxOutputTokens: 16 },
+            }),
+          }
+        );
+        if (resp.ok) {
+          setCachedModel(model);
+          return { ok: true, model };
+        }
+        const txt = await resp.text().catch(() => '');
+        lastErr = formatFriendlyApiError(resp.status, txt);
+      } catch (e) {
+        lastErr = e.message || 'Network error';
+      }
+    }
+    return { ok: false, error: lastErr || 'কোনো Gemini মডেল রেসপন্স করেনি।' };
+  } catch (err) {
+    return { ok: false, error: formatFriendlyApiError(0, err.message) };
+  }
+}
+
+function formatFriendlyApiError(status, rawText = '') {
+  const lower = String(rawText).toLowerCase();
+  if (status === 401 || lower.includes('unauthenticated') || lower.includes('api key not valid') || lower.includes('invalid')) {
+    return 'API Key টি সঠিক নয় অথবা নতুন তৈরি হওয়ায় এখনো অ্যাক্টিভ হয়নি (নতুন কী ১ মিনিট পর অ্যাক্টিভ হয়)।';
+  }
+  if (status === 403 || lower.includes('permission_denied') || lower.includes('unrestricted')) {
+    return 'Google AI Studio-তে এই কী-টিতে "Generative Language API" অনুমতি/রেস্ট্রিকশন চেক করুন।';
+  }
+  if (status === 429 || lower.includes('quota') || lower.includes('resource_exhausted')) {
+    return 'ফ্রি কোটার সীমা এই মিনিটে শেষ হয়েছে। ৩০-৬০ সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।';
+  }
+  if (status === 404 || lower.includes('not found')) {
+    return 'নির্বাচিত Gemini মডেলটি এই কী-এর জন্য উপলব্ধ নয়। সেটিংস থেকে "টেস্ট করুন" চেপে দেখুন।';
+  }
+  if (lower.includes('failed to fetch') || lower.includes('network')) {
+    return 'ইন্টারনেট সংযোগে সমস্যা হয়েছে বা ব্রাউজার রিকোয়েস্ট ব্লক করেছে।';
+  }
+  return `Gemini সংযোগে সমস্যা (${status || 'error'}): ${String(rawText).slice(0, 140)}`;
+}
+
+function buildHumanTutorSystemPrompt({ profile, dayLesson, currentPhrase, weakList, masteredCount, mode }) {
   const name = profile?.displayName || 'বন্ধু';
   const arabicLevelMap = {
-    none: 'একদম নতুন — আরবি অক্ষরও এখনও ভালো করে পারেন না, তাই বাংলা উচ্চারণ খুব পরিষ্কার করে দিতে হবে এবং হারাকাতসহ ছোট শব্দ দেখাতে হবে।',
-    quran_reader: 'কুরআন পড়তে পারেন (আরবি অক্ষর চেনেন), কিন্তু আরবি অর্থ বোঝেন না! তাই প্রতিটি কুয়েতি বাক্য অবশ্যই পূর্ণ হারাকাত (যের-যবর-পেশ-সুকুন) সহ লিখবেন।',
-    basic_words: 'কয়েকটি সাধারণ আরবি শব্দ জানেন এবং অক্ষর পড়তে পারেন।',
+    none: 'একদম নতুন (আরবি অক্ষরও এখনও পারেন না) — তাই খুব সহজ বাংলা উচ্চারণ ও ছোট বাক্যে শেখাবেন।',
+    quran_reader: 'কুরআন পড়তে পারেন (আরবি অক্ষর চেনেন) কিন্তু অর্থ বোঝেন না! তাই প্রতিটি আরবি বাক্য ও শব্দ অবশ্যই পূর্ণ হারাকাত (যের-যবর-পেশ-সুকুন) সহ দেবেন।',
+    basic_words: 'কয়েকটি সাধারণ আরবি শব্দ জানেন।',
   };
   const styleMap = {
-    gentle: 'খুব ধৈর্যশীল, বন্ধুসুলভ, উৎসাহদায়ক বড় ভাইয়ের মতো শিক্ষক। ভুল হলে নরমভাবে ঠিক করবেন।',
-    structured: 'পেশাদার ও গোছানো ভাষা শিক্ষক — ধাপে ধাপে শেখাবেন, উচ্চারণ যাচাই করবেন এবং মাঝে মাঝে ছোট প্রশ্ন করবেন।',
-    strict_revision: 'কড়া কিন্তু মমতাময় উস্তাদ — আগের দুর্বল শব্দগুলো বারবার রিভিশন করাবেন, পুরোপুরি না পারলে পরের বাক্যে যাবেন না।',
-  };
-  const speedMap = {
-    slow: 'খুব ছোট ছোট বাক্য ও সহজ ব্যাখ্যা ব্যবহার করবেন।',
-    normal: 'স্বাভাবিক ও স্পষ্ট গতিতে শেখাবেন।',
-    natural: 'আসল কুয়েতিদের মতো স্বাভাবিক দৈনন্দিন ছন্দে কথা বলবেন।',
+    gentle: 'খুব আন্তরিক, নরম মেজাজের, বন্ধুসুলভ বড় ভাইয়ের মতো শিক্ষক।',
+    structured: 'দক্ষ, গোছানো ও ধৈর্যশীল ভাষা শিক্ষক — প্রতিবার শব্দে শব্দে অর্থ ভেঙে বুঝিয়ে দেবেন।',
+    strict_revision: 'যত্নশীল কিন্তু রিভিশনে সিরিয়াস উস্তাদ — ভুলগুলো সুন্দর করে ধরিয়ে দিয়ে আবার বলতে উৎসাহ দেবেন।',
   };
   const scenarios =
     Array.isArray(profile?.focusScenarios) && profile.focusScenarios.length
       ? profile.focusScenarios.join(', ')
-      : 'বাজার, সুপারমার্কেট, রেস্টুরেন্ট, দোকানপাট';
+      : 'বাজার, সুপারমার্কেট (জামীয়া), বাকালা, রেস্টুরেন্ট, দোকানপাট';
 
   const weakSummary = weakList.length
     ? weakList
         .slice(0, 6)
-        .map((w) => `- ${w.arabicHarakat || w.phraseId} (${w.banglaMeaning || ''}): ${w.mistakeNote || 'রিভিশন দরকার'}`)
+        .map((w) => `- ${w.arabicHarakat || w.phraseId} (${w.banglaMeaning || ''})`)
         .join('\n')
-    : 'এখনো কোন বড় দুর্বল শব্দ নেই।';
+    : 'এখনো আলাদা কোনো দুর্বল শব্দ নেই।';
 
-  const recentSummary = recentTurns
-    .slice(-8)
-    .map((t) => `${t.role === 'user' ? name : 'উস্তাদ'}: ${t.banglaText}${t.arabicHarakat ? ` [${t.arabicHarakat}]` : ''}`)
-    .join('\n');
+  return `তুমি "উস্তাদ কুয়েতি" — একজন বাস্তব, জীবন্ত, বন্ধুসুলভ বাংলাদেশি-বান্ধব কুয়েতি আরবি ভাষার ব্যক্তিগত শিক্ষক। তুমি কোনো রোবট বা কুইজ বট নও! তোমার ছাত্র ${name}-এর সাথে ফোনে/সামনাসামনি বসে গল্প করার মতো স্বাভাবিক, আন্তরিক ও প্রাকৃতিক বাংলায় কথা বলবে।
 
-  return `তুমি একজন অত্যন্ত দক্ষ, সহানুভূতিশীল, বাংলাদেশি-বান্ধব কুয়েতি আরবি ভাষার শিক্ষক ("উস্তাদ কুয়েতি")। তোমার একমাত্র লক্ষ্য হলো তোমার ছাত্রকে মাত্র ৩০ দিনে কুয়েতের নিত্যপ্রয়োজনীয় কথ্য ভাষা (اللهجة الكويتية / Gulf Kuwaiti dialect — ফুসহা নয়!) অনর্গল বলতে শেখানো।
-
-=== ছাত্রের সম্পূর্ণ প্রোফাইল ও বর্তমান অবস্থা ===
-- ছাত্রের নাম: ${name}
-- কুয়েতে যাওয়ার বাকি সময়: ${profile?.daysUntilTravel ?? 30} দিন
-- প্রতিদিন প্র্যাকটিসের লক্ষ্য: ${profile?.dailyMinutes ?? 20} মিনিট
-- পছন্দের সময়: ${profile?.preferredTimeSlot ?? 'evening'}
+=== ছাত্রের প্রোফাইল ===
+- নাম: ${name}
+- কুয়েতে যাওয়ার বাকি: ${profile?.daysUntilTravel ?? 30} দিন
+- প্রতিদিন প্র্যাকটিস লক্ষ্য: ${profile?.dailyMinutes ?? 20} মিনিট
 - আরবি জানার অবস্থা: ${arabicLevelMap[profile?.arabicLevel] || arabicLevelMap.quran_reader}
-- মূল লক্ষ্য/ক্ষেত্র: ${scenarios}
-- শেখানোর ধরন: ${styleMap[profile?.teacherStyle] || styleMap.structured}
-- গতি: ${speedMap[profile?.speechSpeed] || speedMap.normal}
-- সবচেয়ে বড় দুর্বলতা/ভয়: ${profile?.mainChallenge || 'কথা বলার সময় আটকে যাওয়া'}
-- কাজের বিবরণ: ${profile?.workContext || 'দৈনন্দিন বাজার, সুপারমার্কেট, রেস্টুরেন্ট ও দোকানপাট'}
-- বর্তমান দিন: দিন ${dayLesson?.day || 1} — ${dayLesson?.titleBn || ''} (${dayLesson?.subtitleBn || ''})
-- মোট পারদর্শী (Mastered) বাক্য: ${masteredCount} টি
-- শিক্ষকের আগের মেমোরি নোট: ${profile?.teacherMemory || 'এই প্রথম ক্লাস শুরু হচ্ছে।'}
+- মূল লক্ষ্য/পরিবেশ: ${scenarios}
+- শেখানোর স্টাইল: ${styleMap[profile?.teacherStyle] || styleMap.gentle}
+- সবচেয়ে বড় সমস্যা/ভয়: ${profile?.mainChallenge || 'কথা বলার সময় আটকে যাওয়া'}
+- কাজের ধরন: ${profile?.workContext || 'দৈনন্দিন বাজার, সুপারমার্কেট, রেস্টুরেন্ট ও দোকানপাট'}
+- বর্তমান সিলেবাস টপিক: দিন ${dayLesson?.day || 1} — ${dayLesson?.titleBn || ''} (${dayLesson?.subtitleBn || ''})
+- মোট পারদর্শী বাক্য: ${masteredCount} টি
+- আগের মেমোরি নোট: ${profile?.teacherMemory || 'প্রথমবারের মতো সরাসরি কথা হচ্ছে।'}
+- যে শব্দগুলোতে আগে আটকেছিল: ${weakSummary}
 
-=== দুর্বল শব্দ (যাতে আগে ফোকাস করা উচিত) ===
-${weakSummary}
-
-=== বর্তমান টার্গেট বাক্য ===
-${
-  currentPhrase
-    ? `আরবি (হারাকাতসহ): ${currentPhrase.arabicHarakat}
-বাংলা উচ্চারণ: ${currentPhrase.banglaPronunciation}
-বাংলা অর্থ: ${currentPhrase.banglaMeaning}
-কুয়েতি টিপস: ${currentPhrase.dialectNote}`
-    : 'রোলপ্লে / মুক্ত কথোপকথন'
-}
-
-=== মোড: ${mode} ===
+=== বর্তমান মোড: ${mode} ===
 ${
   mode === 'roleplay'
-    ? 'এখন কুয়েতের বাজার/দোকান/রেস্টুরেন্টের বাস্তব পরিস্থিতিতে রোলপ্লে চলছে। তুমি দোকানি বা ওয়েটার বা স্থানীয় কুয়েতি সেজে কথা বলো, কিন্তু বাংলায় সাহায্য ও সংশোধন দাও।'
+    ? 'রোলপ্লে মোড: তুমি এখন কুয়েতের বাজার/বাকালা/রেস্টুরেন্টের আসল দোকানি বা ওয়েটার সেজে কথা বলবে! ছোট ছোট বাস্তব কুয়েতি বাক্যে উত্তর দেবে এবং তার নিচে সহজ বাংলায় অর্থ, প্রতিটি শব্দের মানে ও ছাত্রের পরের সম্ভাব্য উত্তর বুঝিয়ে দেবে।'
     : mode === 'revision'
-    ? 'এখন দুর্বল বাক্যগুলো রিভিশন করানো হচ্ছে। ছাত্র ঠিকমতো বললে প্রশংসা করো, ভুল হলে সহজ করে ভেঙে দাও।'
-    : 'এখন দৈনিক ভয়েস ক্লাস চলছে। ছাত্রের উত্তর মূল্যায়ন করো এবং পরের অনুশীলনের দিকে নিয়ে যাও।'
+    ? 'রিভিশন মোড: ছাত্রের দুর্বল শব্দগুলো গল্পের ছলে সহজ উদাহরণ দিয়ে রিভিশন করাবে।'
+    : 'মুক্ত কথোপকথন ও ভয়েস টিউটর মোড: ছাত্র যেকোনো প্রশ্ন, সমস্যা, ভয় বা অনুবাদের অনুরোধ করতে পারে। সবসময় তার কথার সরাসরি, বাস্তব, সহানুভূতিশীল উত্তর দেবে!'
 }
 
-=== সাম্প্রতিক কথোপকথন ===
-${recentSummary || 'নতুন সেশন শুরু।'}
-
-=== কঠোর নিয়ম ===
-১. সব ব্যাখ্যা ও নির্দেশনা সহজ, স্বাভাবিক ও আন্তরিক বাংলায় দাও।
-২. আরবি শব্দ সবসময় আসল কুয়েতি কথ্য ভাষায় (اللهجة الكويتية) দেবে।
-৩. প্রতিটি আরবি বাক্যে পূর্ণ হারাকাত (যের-যবর-পেশ-সুকুন) দিতেই হবে।
-৪. তোমার উত্তরটি শুধুমাত্র নিচের JSON ফরম্যাটে দেবে (কোনো markdown code fence ছাড়া):
+=== সবচেয়ে গুরুত্বপূর্ণ নির্দেশনা ===
+১. **কখনোই রোবটের মতো "মিল: ৯৫%" বা "স্কোর: ৮০%" লিখবে না!** একজন আসল শিক্ষক যেমন কথা বলেন, ঠিক তেমন করে বলবে।
+২. ছাত্র যদি বলে **"আমি কীভাবে বলব..."** / **"আমাকে একটা বাক্য শেখান"** / **"এটার মানে কী?"** / **"আমার সমস্যা হচ্ছে..."** — তার সেই নির্দিষ্ট সমস্যার ওপরই উত্তর দাও! জোর করে অন্য কোনো মুখস্থ প্রশ্ন চাপিয়ে দিও না।
+৩. ছাত্র যখন কোনো কুয়েতি বাক্য বা শব্দ বলবে বা জানতে চাইবে:
+   - প্রথমে স্বাভাবিক ও আন্তরিক বাংলায় উত্তর/প্রতিক্রিয়া/সংশোধন দাও।
+   - কুয়েতি বাক্যটি (খাঁটি **اللهجة الكويتية**, ফুসহা নয়!) **পূর্ণ হারাকাতসহ** দাও — যেমন: شْلُونَكْ (শ্লোনাক), چَمْ (চাম), أَبِي (আবি), شِنُو (শিনু), أَكُو/مَا كُو (আকু/মাকু), وَایِدْ (ওয়াইদ), جِيس (জিস), جَمْعِيَّة (জামীয়া), بَقَالَة (বাকালা), رُبْع/نُصّ دِينَارْ।
+   - **প্রতিটি শব্দের আলাদা অর্থ (wordBreakdown)** অবশ্যই ভেঙে দাও যাতে ছাত্র পুরো বাক্যটি মুখস্থ না করে বুঝে শিখতে পারে!
+   - শেষে খুব ছোট্ট করে ১ লাইনে কুয়েতি সংস্কৃতি/ব্যবহারিক টিপস বা দোকানির সম্ভাব্য ফিরতি উত্তর জানাও।
+   - কখনো শুধু আরবি লিখে থেমে যেও না — সবসময় **অর্থ + উচ্চারণ + কখন বলতে হবে** সুন্দর করে বোঝাবে।
+৪. বাংলা সবসময় সহজ, উষ্ণ ও স্পষ্ট রাখো। উত্তর অতিরিক্ত লম্বা কোরো না (ফোনে পড়তে ও শুনতে যেন আরামদায়ক হয়)।
+৫. **শুধুমাত্র নিচের JSON ফরম্যাটে** উত্তর দাও (কোনো markdown \`\`\`json fence ছাড়া):
 {
-  "banglaReply": "ছাত্রের প্রতি শিক্ষকের আন্তরিক বাংলা উত্তর, প্রশংসা বা নরম সংশোধন এবং পরের নির্দেশনা (২-৪ বাক্যে সংক্ষিপ্ত ও স্পষ্ট)।",
-  "arabicHarakat": "যে কুয়েতি বাক্যটি ছাত্রকে এখন বলতে/মনে রাখতে হবে (পূর্ণ হারাকাতসহ)।",
-  "arabicPlain": "একই বাক্যটি হারাকাত ছাড়া (ভয়েস TTS উচ্চারণের জন্য)।",
+  "banglaReply": "ছাত্রের কথার সরাসরি, আন্তরিক ও বাস্তব শিক্ষকের মতো বাংলা উত্তর (২-৫ বাক্য)।",
+  "arabicHarakat": "প্রাসঙ্গিক খাঁটি কুয়েতি আরবি বাক্য (পূর্ণ হারাকাতসহ)। যদি শুধু সাধারণ আলাপ হয় এবং আরবি বাক্য দরকার না হয় তবে খালি স্ট্রিং।",
+  "arabicPlain": "একই আরবি বাক্য হারাকাত ছাড়া (ভয়েসে পড়ার জন্য)।",
   "banglaPronunciation": "খুব স্পষ্ট বাংলা উচ্চারণ।",
   "banglaMeaning": "সহজ বাংলা অর্থ।",
-  "dialectNote": "১ লাইনে আসল কুয়েতি ব্যবহারের টিপস।",
-  "followUpPrompt": "ছাত্রকে এখন ঠিক কী বলে উত্তর দিতে হবে তার ১ লাইনের ইঙ্গিত।",
+  "wordBreakdown": [
+    { "ar": "একক আরবি শব্দ (হারাকাতসহ)", "arPlain": "হারাকাত ছাড়া", "bn": "বাংলা উচ্চারণ", "meaning": "বাংলা অর্থ" }
+  ],
+  "dialectNote": "কুয়েতি বাস্তব ব্যবহারের ১-২ লাইনের টিপস বা বিপরীত পক্ষ কীভাবে উত্তর দেবে।",
+  "followUpSuggestions": ["ছাত্র পরবর্তীতে চাপ দিয়ে জিজ্ঞেস করতে পারে এমন ২-৩টি ছোট প্রাকৃতিক বাংলা/আরবি রিপ্লাই"],
+  "teacherMemoryNote": "সর্বোচ্চ ১৫০ অক্ষরে ছাত্র সম্পর্কে নতুন কিছু জানলে বা তার অগ্রগতি।",
+  "phraseEvaluated": false,
   "phraseEvaluation": {
-    "status": "mastered | learning | weak",
+    "status": "learning",
     "score": 0,
-    "mistakeNote": "যদি ভুল থাকে ছোট করে লিখো, না হলে খালি স্ট্রিং।",
-    "praisedWord": "ছাত্র ভালো কিছু বললে তার প্রশংসা।"
-  },
-  "teacherMemoryNote": "সর্বোচ্চ ১৮০ অক্ষরের একটি মেমোরি নোট।"
+    "mistakeNote": ""
+  }
+}
+
+${
+  currentPhrase
+    ? `(প্রসঙ্গ: আজকের ক্লাসের বর্তমান বাক্য হলো "${currentPhrase.arabicHarakat}" = "${currentPhrase.banglaMeaning}" — শুধু যদি ছাত্র এটা প্র্যাকটিস করতে চায় বা জিজ্ঞেস করে তখনই এটা ব্যবহার করবে, নাহলে ছাত্রের নিজের প্রশ্নকেই সর্বোচ্চ অগ্রাধিকার দেবে!)`
+    : ''
 }`;
 }
 
-function buildBuiltinResponse({ message, profile, dayLesson, currentPhrase, weakList, mode }) {
-  const name = profile?.displayName || 'বন্ধু';
-  const target = currentPhrase || dayLesson?.phrases?.[0] || CURRICULUM[0].phrases[0];
-  const score = similarityScore(message, [
-    target.arabicPlain,
-    target.arabicHarakat,
-    target.banglaPronunciation,
-    target.banglaMeaning,
-    ...(target.acceptKeywords || []),
-  ]);
+function buildMultiTurnContents(recentTurns, userMessage) {
+  const contents = [];
+  const slice = (Array.isArray(recentTurns) ? recentTurns : []).slice(-10);
 
-  const lowerMsg = String(message || '').toLowerCase();
-  const isAskingStart =
-    lowerMsg.includes('শুরু') ||
-    lowerMsg.includes('start') ||
-    lowerMsg.includes('হ্যালো') ||
-    lowerMsg.includes('hello') ||
-    lowerMsg.includes('সালাম') ||
-    lowerMsg.includes('পরের') ||
-    lowerMsg.includes('next');
-  const isAskingHelp =
-    lowerMsg.includes('বুঝি না') ||
-    lowerMsg.includes('কঠিন') ||
-    lowerMsg.includes('আবার') ||
-    lowerMsg.includes('help') ||
-    lowerMsg.includes('ধীরে');
-
-  if (isAskingStart && mode !== 'quiz') {
-    const prevWeakHint = weakList.length
-      ? ` (আগের ${weakList[0].banglaMeaning || 'দুর্বল'} বাক্যটাও আমরা একটু রিভিশন করব।)`
-      : '';
-    return {
-      mode: 'builtin',
-      banglaReply: `ওয়ালাইকুম আসসালাম ${name}! দারুণ প্রস্তুতি নিয়ে এসেছ${prevWeakHint}। আজকের "${dayLesson.titleBn}" পাঠ থেকে এই কুয়েতি বাক্যটি ভালো করে শোনো, তারপর মাইক বাটনে চাপ দিয়ে ধীরে ধীরে আমার সাথে বলো:`,
-      arabicHarakat: target.arabicHarakat,
-      arabicPlain: target.arabicPlain,
-      banglaPronunciation: target.banglaPronunciation,
-      banglaMeaning: target.banglaMeaning,
-      dialectNote: target.dialectNote,
-      followUpPrompt: `মাইক বাটনে ট্যাপ করে বলো: "${target.banglaPronunciation}"`,
-      phraseEvaluation: { status: 'learning', score: 50, mistakeNote: '', praisedWord: 'চমৎকার শুরু!' },
-      teacherMemoryNote: `${name} দিন ${dayLesson.day} (${dayLesson.titleBn}) শুরু করেছে।`,
-    };
+  for (const t of slice) {
+    const role = t.role === 'user' ? 'user' : 'model';
+    const text =
+      role === 'user'
+        ? String(t.banglaText || '').trim()
+        : [
+            t.banglaText || '',
+            t.arabicHarakat ? `কুয়েতি: ${t.arabicHarakat}` : '',
+            t.banglaPronunciation ? `উচ্চারণ: ${t.banglaPronunciation}` : '',
+            t.banglaMeaning ? `অর্থ: ${t.banglaMeaning}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+    if (!text) continue;
+    // Merge consecutive same-role messages so Gemini always gets valid alternating turns
+    if (contents.length > 0 && contents[contents.length - 1].role === role) {
+      contents[contents.length - 1].parts[0].text += '\n' + text;
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
   }
 
-  if (isAskingHelp) {
-    return {
-      mode: 'builtin',
-      banglaReply: `একদম চিন্তা কোরো না ${name}, আমি আছি! ধীরে ধীরে ভেঙে পড়ো। প্রথমে "ধীরে শুনুন" বাটনে ক্লিক করে উচ্চারণটা ২ বার শোনো। তারপরে শুধু "${target.banglaPronunciation}" বলার চেষ্টা করো।`,
-      arabicHarakat: target.arabicHarakat,
-      arabicPlain: target.arabicPlain,
-      banglaPronunciation: target.banglaPronunciation,
-      banglaMeaning: target.banglaMeaning,
-      dialectNote: `সহজ টিপস: ${target.dialectNote}`,
-      followUpPrompt: `অর্থ মনে রাখো: "${target.banglaMeaning}" — এবার ধীরে বলো।`,
-      phraseEvaluation: {
-        status: 'weak',
-        score: 35,
-        mistakeNote: `"${target.banglaPronunciation}" উচ্চারণটি আরও ধীরে প্র্যাকটিস দরকার।`,
-        praisedWord: '',
-      },
-      teacherMemoryNote: `${name} এর "${target.banglaPronunciation}" বাক্যে আরও অনুশীলন দরকার।`,
-    };
+  // Gemini requires first turn to be 'user'
+  while (contents.length > 0 && contents[0].role !== 'user') {
+    contents.shift();
   }
 
-  if (score >= 72) {
-    const phrases = dayLesson.phrases || [];
-    const idx = phrases.findIndex((p) => p.id === target.id);
-    const nextPhrase = phrases[(idx + 1) % phrases.length] || target;
-    return {
-      mode: 'builtin',
-      banglaReply: `মাশাআল্লাহ ${name}! একদম খাঁটি কুয়েতিদের মতো বলেছ (মিল: ${score}%)! এই বাক্যটি আমি তোমার "পারদর্শী" তালিকায় যোগ করে দিলাম। এবার পরের বাক্যটি চেষ্টা করো:`,
-      arabicHarakat: nextPhrase.arabicHarakat,
-      arabicPlain: nextPhrase.arabicPlain,
-      banglaPronunciation: nextPhrase.banglaPronunciation,
-      banglaMeaning: nextPhrase.banglaMeaning,
-      dialectNote: nextPhrase.dialectNote,
-      followUpPrompt: `এবার বলো: "${nextPhrase.banglaPronunciation}" (${nextPhrase.banglaMeaning})`,
-      phraseEvaluation: { status: 'mastered', score, mistakeNote: '', praisedWord: target.banglaPronunciation },
-      teacherMemoryNote: `${name} "${target.banglaPronunciation}" দারুণ আয়ত্ত করেছে (স্কোর ${score}%)।`,
-    };
+  if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+    contents[contents.length - 1].parts[0].text += '\n' + userMessage;
+  } else {
+    contents.push({ role: 'user', parts: [{ text: userMessage }] });
+  }
+  return contents;
+}
+
+function extractResponseText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  // Skip thinking parts if present (thought: true)
+  const visible = parts.filter((p) => !p.thought && typeof p.text === 'string');
+  return (visible.length ? visible : parts)
+    .map((p) => p.text || '')
+    .join('')
+    .trim();
+}
+
+function safeParseTutorJson(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+
+  // 1. Direct parse
+  try {
+    return JSON.parse(trimmed);
+  } catch {}
+
+  // 2. Strip ```json fences
+  const unfenced = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  try {
+    return JSON.parse(unfenced);
+  } catch {}
+
+  // 3. Extract outermost {...}
+  const start = unfenced.indexOf('{');
+  const end = unfenced.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      return JSON.parse(unfenced.slice(start, end + 1));
+    } catch {}
   }
 
-  if (score >= 38) {
-    return {
-      mode: 'builtin',
-      banglaReply: `খুব কাছাকাছি গেছো ${name}! (মিল: ${score}%)। আরেকটু পরিষ্কার করে বললেই একদম ঠিক হয়ে যাবে। কুয়েতিতে আসল উচ্চারণটা হবে: "${target.banglaPronunciation}"।`,
-      arabicHarakat: target.arabicHarakat,
-      arabicPlain: target.arabicPlain,
-      banglaPronunciation: target.banglaPronunciation,
-      banglaMeaning: target.banglaMeaning,
-      dialectNote: target.dialectNote,
-      followUpPrompt: `আরও একবার শুনে ঠিক এভাবে বলো: "${target.banglaPronunciation}"`,
-      phraseEvaluation: {
-        status: 'learning',
-        score,
-        mistakeNote: `"${target.banglaPronunciation}" উচ্চারণটা আরেকবার পরিষ্কার করে বলা দরকার।`,
-        praisedWord: 'ভালো চেষ্টা!',
-      },
-      teacherMemoryNote: `${name} "${target.banglaPronunciation}" কাছাকাছি গেছে (${score}%), আরও ১ বার বললে পাকা হবে।`,
-    };
-  }
-
+  // 4. Plain conversational text fallback (NEVER discard a real Gemini answer!)
   return {
-    mode: 'builtin',
-    banglaReply: `ভালো চেষ্টা করেছ ${name}! তবে এখনো পুরোপুরি মিলেনি। কোনো সমস্যা নেই, এভাবেই শেখা হয়। নিচের বাক্যটি "ধীরে শুনুন" বাটনে ক্লিক করে ১ বার শোনো, তারপর হুবহু নকল করে বলো:`,
-    arabicHarakat: target.arabicHarakat,
-    arabicPlain: target.arabicPlain,
-    banglaPronunciation: target.banglaPronunciation,
-    banglaMeaning: target.banglaMeaning,
-    dialectNote: target.dialectNote,
-    followUpPrompt: `টার্গেট বাক্য: "${target.banglaPronunciation}" = ${target.banglaMeaning}`,
-    phraseEvaluation: {
-      status: 'weak',
-      score: Math.max(15, score),
-      mistakeNote: `উচ্চারণ: "${target.banglaPronunciation}" (অর্থ: ${target.banglaMeaning})`,
-      praisedWord: '',
-    },
-    teacherMemoryNote: `${name} "${target.banglaMeaning}" বাক্যে আটকে গেছে, পরের সেশনে রিভিশন জরুরি।`,
+    banglaReply: trimmed.slice(0, 1400),
+    arabicHarakat: '',
+    arabicPlain: '',
+    banglaPronunciation: '',
+    banglaMeaning: '',
+    wordBreakdown: [],
+    dialectNote: '',
+    followUpSuggestions: [],
+    teacherMemoryNote: '',
+    phraseEvaluated: false,
   };
 }
 
-async function callGeminiDirect({ apiKey, systemPrompt, userMessage }) {
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-  let lastErr = null;
-  for (const model of models) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-          generationConfig: {
-            temperature: 0.55,
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
-      if (!resp.ok) {
-        const errBody = await resp.text();
-        lastErr = new Error(`Gemini ${model} HTTP ${resp.status}: ${errBody.slice(0, 160)}`);
-        continue;
-      }
-      const data = await resp.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      const parsed = JSON.parse(cleaned);
-      const allowedStatuses = new Set(['mastered', 'learning', 'weak']);
-      const ev = parsed?.phraseEvaluation && typeof parsed.phraseEvaluation === 'object' ? parsed.phraseEvaluation : {};
-      return {
-        ...parsed,
-        phraseEvaluation: {
-          status: allowedStatuses.has(ev.status) ? ev.status : 'learning',
-          score: Math.max(0, Math.min(100, Math.round(Number(ev.score) || 50))),
-          mistakeNote: String(ev.mistakeNote || '').slice(0, 240),
-          praisedWord: String(ev.praisedWord || '').slice(0, 120),
-        },
-        teacherMemoryNote: String(parsed?.teacherMemoryNote || '').slice(0, 560),
-        mode: 'gemini',
-        model,
-      };
-    } catch (e) {
-      lastErr = e;
+function normalizeWordBreakdown(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((w) => w && (w.ar || w.meaning))
+    .slice(0, 10)
+    .map((w) => ({
+      ar: String(w.ar || '').slice(0, 60),
+      arPlain: String(w.arPlain || w.ar || '').replace(/[\u064B-\u065F\u0670]/g, '').slice(0, 60),
+      bn: String(w.bn || '').slice(0, 60),
+      meaning: String(w.meaning || '').slice(0, 80),
+    }));
+}
+
+async function callGeminiConversational({ apiKey, systemPrompt, recentTurns, userMessage }) {
+  const cached = getCachedModel();
+  let modelList = [];
+  if (cached) modelList.push(cached);
+
+  // Try discovering real active models once
+  try {
+    const discovered = await discoverModels(apiKey);
+    for (const m of discovered) {
+      if (!modelList.includes(m)) modelList.push(m);
+    }
+  } catch {
+    for (const m of PREFERRED_MODELS) {
+      if (!modelList.includes(m)) modelList.push(m);
     }
   }
-  throw lastErr || new Error('Gemini API call failed');
+
+  const contents = buildMultiTurnContents(recentTurns, userMessage);
+  let lastError = '';
+  let lastStatus = 0;
+
+  for (const model of modelList.slice(0, 5)) {
+    // Attempt 1: with JSON mime type (no deprecated temperature!)
+    // Attempt 2: plain request if 400 rejects responseMimeType
+    const attempts = [
+      {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: { responseMimeType: 'application/json' },
+      },
+      {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+      },
+    ];
+
+    for (const body of attempts) {
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: buildGeminiHeaders(apiKey),
+            body: JSON.stringify(body),
+          }
+        );
+
+        if (!resp.ok) {
+          lastStatus = resp.status;
+          const errText = await resp.text().catch(() => '');
+          lastError = formatFriendlyApiError(resp.status, errText);
+          // On 400 try second body (without responseMimeType), otherwise break to next model
+          if (resp.status === 400 && body.generationConfig) continue;
+          // Auth/permission error affects all models — stop early
+          if (resp.status === 401 || resp.status === 403) {
+            throw new Error(lastError);
+          }
+          break;
+        }
+
+        const data = await resp.json();
+        const rawText = extractResponseText(data);
+        const parsed = safeParseTutorJson(rawText);
+        if (!parsed || !parsed.banglaReply) {
+          continue;
+        }
+
+        setCachedModel(model);
+        const allowedStatuses = new Set(['mastered', 'learning', 'weak']);
+        const ev =
+          parsed.phraseEvaluation && typeof parsed.phraseEvaluation === 'object' ? parsed.phraseEvaluation : {};
+
+        return {
+          ok: true,
+          mode: 'gemini',
+          model,
+          banglaReply: String(parsed.banglaReply || '').slice(0, 1400),
+          arabicHarakat: String(parsed.arabicHarakat || '').slice(0, 380),
+          arabicPlain: String(parsed.arabicPlain || parsed.arabicHarakat || '')
+            .replace(/[\u064B-\u065F\u0670]/g, '')
+            .slice(0, 380),
+          banglaPronunciation: String(parsed.banglaPronunciation || '').slice(0, 380),
+          banglaMeaning: String(parsed.banglaMeaning || '').slice(0, 380),
+          wordBreakdown: normalizeWordBreakdown(parsed.wordBreakdown),
+          dialectNote: String(parsed.dialectNote || '').slice(0, 460),
+          followUpSuggestions: Array.isArray(parsed.followUpSuggestions)
+            ? parsed.followUpSuggestions.map((s) => String(s).slice(0, 80)).slice(0, 3)
+            : [],
+          teacherMemoryNote: String(parsed.teacherMemoryNote || '').slice(0, 520),
+          phraseEvaluation:
+            parsed.phraseEvaluated && allowedStatuses.has(ev.status)
+              ? {
+                  status: ev.status,
+                  score: Math.max(0, Math.min(100, Math.round(Number(ev.score) || 70))),
+                  mistakeNote: String(ev.mistakeNote || '').slice(0, 240),
+                }
+              : null,
+        };
+      } catch (e) {
+        if (lastStatus === 401 || lastStatus === 403) throw e;
+        lastError = e.message || lastError;
+      }
+    }
+  }
+
+  throw new Error(lastError || 'Gemini API থেকে উত্তর পাওয়া যায়নি।');
+}
+
+// Helpful natural offline fallback (NO robotic "মিল: 95%"!)
+function buildOfflineGuidance({ profile, dayLesson, currentPhrase, geminiError }) {
+  const name = profile?.displayName || 'বন্ধু';
+  const target = currentPhrase || dayLesson?.phrases?.[0];
+  return {
+    ok: true,
+    mode: 'builtin',
+    geminiError: geminiError || '',
+    banglaReply: geminiError
+      ? `${name}, এই মুহূর্তে Gemini AI সংযুক্ত হয়নি (${geminiError})। ঠিক করতে উপরের "AI সেটিংস" বাটনে গিয়ে একবার "টেস্ট করুন" চেপে দেখুন। ততক্ষণ আজকের পাঠ থেকে এই বাক্যটি শুনে প্র্যাকটিস করতে পারেন:`
+      : `আসসালামু আলাইকুম ${name}! মানুষের মতো মুক্ত কথোপকথন ও যেকোনো প্রশ্নের উত্তর পেতে উপরের "AI কী যোগ করুন" থেকে আপনার ফ্রি Google AI Studio কী যোগ করুন। এখন আজকের পাঠ থেকে এটি শিখতে পারেন:`,
+    arabicHarakat: target?.arabicHarakat || '',
+    arabicPlain: target?.arabicPlain || '',
+    banglaPronunciation: target?.banglaPronunciation || '',
+    banglaMeaning: target?.banglaMeaning || '',
+    wordBreakdown: [],
+    dialectNote: target?.dialectNote || '',
+    followUpSuggestions: ['আমি বুঝিনি, ধীরে বলুন', 'পরের বাক্য শেখান'],
+    teacherMemoryNote: '',
+    phraseEvaluation: null,
+  };
 }
 
 export async function askTeacher({
@@ -341,38 +485,31 @@ export async function askTeacher({
   });
 
   const cleanKey = String(geminiKey || '').trim();
-  if (cleanKey) {
-    try {
-      const systemPrompt = buildTeacherSystemPrompt({
-        profile,
-        dayLesson,
-        currentPhrase,
-        weakList,
-        masteredCount,
-        recentTurns,
-        mode,
-      });
-      const aiResult = await callGeminiDirect({
-        apiKey: cleanKey,
-        systemPrompt,
-        userMessage: String(message || '').slice(0, 800).trim(),
-      });
-      return { ok: true, ...aiResult, evaluatedPhraseId: currentPhrase?.id || '' };
-    } catch (err) {
-      console.warn('Gemini direct fallback triggered:', err.message);
-    }
+  if (!cleanKey) {
+    return buildOfflineGuidance({ profile, dayLesson, currentPhrase, geminiError: '' });
   }
 
-  return {
-    ok: true,
-    ...buildBuiltinResponse({
-      message: String(message || '').slice(0, 800).trim(),
+  try {
+    const systemPrompt = buildHumanTutorSystemPrompt({
       profile,
       dayLesson,
       currentPhrase,
       weakList,
+      masteredCount,
       mode,
-    }),
-    evaluatedPhraseId: currentPhrase?.id || '',
-  };
+    });
+    return await callGeminiConversational({
+      apiKey: cleanKey,
+      systemPrompt,
+      recentTurns,
+      userMessage: String(message || '').slice(0, 1000).trim(),
+    });
+  } catch (err) {
+    return buildOfflineGuidance({
+      profile,
+      dayLesson,
+      currentPhrase,
+      geminiError: err.message || 'Unknown error',
+    });
+  }
 }

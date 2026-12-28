@@ -17,6 +17,7 @@ export function pickVoice(langPrefix) {
   if (lower.startsWith('bn')) {
     return (
       voices.find((v) => v.lang.toLowerCase() === 'bn-bd') ||
+      voices.find((v) => v.lang.toLowerCase() === 'bn-in') ||
       voices.find((v) => v.lang.toLowerCase().startsWith('bn')) ||
       null
     );
@@ -24,13 +25,17 @@ export function pickVoice(langPrefix) {
   return voices.find((v) => v.lang.toLowerCase().startsWith(lower)) || null;
 }
 
-export function speakText(text, { lang = 'ar-KW', rate = 0.85, onEnd } = {}) {
+export function hasBanglaVoice() {
+  return Boolean(pickVoice('bn'));
+}
+
+export function speakText(text, { lang = 'ar-KW', rate = 0.85, onEnd, cancel = true } = {}) {
   if (typeof window === 'undefined' || !window.speechSynthesis || !text) {
     if (onEnd) onEnd();
     return false;
   }
   try {
-    window.speechSynthesis.cancel();
+    if (cancel) window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     const chosen = pickVoice(lang);
     if (chosen) {
@@ -52,6 +57,36 @@ export function speakText(text, { lang = 'ar-KW', rate = 0.85, onEnd } = {}) {
   } catch {
     if (onEnd) onEnd();
     return false;
+  }
+}
+
+// Smoothly speak Bangla teacher reply (if Bangla voice exists) followed by Kuwaiti Arabic sentence
+export function speakTutorTurn({ banglaText, arabicPlain, arabicRate = 0.82 }) {
+  if (typeof window === 'undefined' || !window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+
+  const bnVoice = pickVoice('bn');
+  const cleanAr = String(arabicPlain || '').trim();
+  const cleanBn = String(banglaText || '')
+    .replace(/[*_`#]/g, '')
+    .slice(0, 320)
+    .trim();
+
+  if (bnVoice && cleanBn) {
+    speakText(cleanBn, {
+      lang: 'bn-BD',
+      rate: 0.96,
+      cancel: true,
+      onEnd: () => {
+        if (cleanAr) {
+          setTimeout(() => {
+            speakText(cleanAr, { lang: 'ar-KW', rate: arabicRate, cancel: false });
+          }, 250);
+        }
+      },
+    });
+  } else if (cleanAr) {
+    speakText(cleanAr, { lang: 'ar-KW', rate: arabicRate, cancel: true });
   }
 }
 
