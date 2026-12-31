@@ -28,6 +28,7 @@ export default function App() {
   const [profile, setProfile] = useState(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [savingOnboarding, setSavingOnboarding] = useState(false);
+  const [onboardingError, setOnboardingError] = useState('');
   const [editingProfile, setEditingProfile] = useState(false);
 
   const [progressMap, setProgressMap] = useState({});
@@ -120,18 +121,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    let unsubProgress = null;
-    let unsubSessions = null;
-
     const unsubAuth = onAuthStateChanged(auth, async (u) => {
-      unsubProgress?.();
-      unsubSessions?.();
-      unsubProgress = null;
-      unsubSessions = null;
-
       setUser(u);
       userRef.current = u;
       setAuthReady(true);
+      setOnboardingError('');
 
       if (!u) {
         setProfile(null);
@@ -144,11 +138,9 @@ export default function App() {
       }
 
       setProfileLoading(true);
-      let loadedSpaceId = DEFAULT_SPACE_ID;
       try {
         const p = await getLearnerProfile(u.uid);
         setProfile(p);
-        loadedSpaceId = p?.activeSpaceId || DEFAULT_SPACE_ID;
         if (p?.currentDay) {
           setActiveDay(p.currentDay);
         }
@@ -160,29 +152,34 @@ export default function App() {
 
       // Fetch server-enforced 30 lifetime free voice turns quota (NO localStorage enforcement!)
       refreshQuota(u);
-
-      unsubProgress = subscribePhraseProgress(
-        u.uid,
-        (map) => {
-          setProgressMap(map);
-        },
-        loadedSpaceId
-      );
-      unsubSessions = subscribeRecentSessions(
-        u.uid,
-        (list) => {
-          setSessions(list);
-        },
-        loadedSpaceId
-      );
     });
 
     return () => {
       unsubAuth();
+    };
+  }, [refreshQuota]);
+
+  useEffect(() => {
+    if (!user?.uid) return undefined;
+    const unsubProgress = subscribePhraseProgress(
+      user.uid,
+      (map) => {
+        setProgressMap(map);
+      },
+      activeSpaceId
+    );
+    const unsubSessions = subscribeRecentSessions(
+      user.uid,
+      (list) => {
+        setSessions(list);
+      },
+      activeSpaceId
+    );
+    return () => {
       unsubProgress?.();
       unsubSessions?.();
     };
-  }, [refreshQuota]);
+  }, [user?.uid, activeSpaceId]);
 
   const handleSaveGeminiKey = (newKey) => {
     setGeminiKey(newKey);
@@ -200,9 +197,33 @@ export default function App() {
     } catch {}
   };
 
+  const formatProfileSaveError = (err) => {
+    let rawMsg = err instanceof Error ? err.message : String(err || '');
+    let parsedErr = '';
+    try {
+      const parsed = JSON.parse(rawMsg);
+      if (parsed?.error) parsedErr = String(parsed.error);
+    } catch {}
+    const detail = parsedErr || rawMsg;
+    if (/permission[-_\s]?denied|Missing or insufficient permissions/i.test(detail)) {
+      return `প্রোফাইল সেভ করতে অনুমতি মেলেনি (permission-denied)। আপনার ইন্টারনেট/লগইন ঠিক আছে, তবে Firebase Firestore Rules যাচাই করা প্রয়োজন। বিবরণ: ${detail.slice(0, 140)}`;
+    }
+    if (/unauthenticated/i.test(detail)) {
+      return `লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে আবার Google দিয়ে লগইন করুন। বিবরণ: ${detail.slice(0, 140)}`;
+    }
+    if (/unavailable|offline|network|failed to fetch/i.test(detail)) {
+      return `ইন্টারনেট বা সার্ভারে সংযোগ হচ্ছে না। একটু পর আবার চেষ্টা করুন। বিবরণ: ${detail.slice(0, 140)}`;
+    }
+    return `প্রোফাইল সেভ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন। বিবরণ: ${detail.slice(0, 160)}`;
+  };
+
   const handleOnboardingComplete = async (formData) => {
-    if (!user?.uid) return;
+    if (!user?.uid) {
+      setOnboardingError('লগইন তথ্য পাওয়া যায়নি। অনুগ্রহ করে পেজটি রিফ্রেশ করে আবার চেষ্টা করুন।');
+      return;
+    }
     setSavingOnboarding(true);
+    setOnboardingError('');
     try {
       const saved = await saveLearnerProfile(user.uid, {
         ...formData,
@@ -213,8 +234,10 @@ export default function App() {
       setActiveDay(saved.currentDay || 1);
       setEditingProfile(false);
       setActiveTab('teacher');
+      refreshQuota(user);
     } catch (err) {
       console.error('Failed to save profile:', err);
+      setOnboardingError(formatProfileSaveError(err));
     } finally {
       setSavingOnboarding(false);
     }
@@ -244,8 +267,12 @@ export default function App() {
         initialProfile={profile}
         onComplete={handleOnboardingComplete}
         saving={savingOnboarding}
+        saveError={onboardingError}
         isEditing={editingProfile}
-        onCancel={() => setEditingProfile(false)}
+        onCancel={() => {
+          setOnboardingError('');
+          setEditingProfile(false);
+        }}
       />
     );
   }

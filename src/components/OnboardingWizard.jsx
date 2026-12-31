@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, ArrowLeft, Check, Sparkles, Clock, BookOpen, MessageSquare, User, Globe } from 'lucide-react';
+import { ArrowRight, ArrowLeft, Check, Sparkles, Clock, BookOpen, MessageSquare, User, Globe, AlertCircle } from 'lucide-react';
 import {
   DEFAULT_NATIVE_LANG,
   DEFAULT_TARGET_LANG,
@@ -8,6 +8,7 @@ import {
   listAvailableTargetLangs,
   makeSpaceId,
 } from '../languagePacks/registry';
+import { truncateUtf8Bytes, sanitizeStringList } from '../lib/store';
 
 const SCENARIO_OPTIONS = [
   { id: 'market', label: 'বাজার ও কাঁচাবাজার' },
@@ -71,7 +72,15 @@ const CHALLENGES = [
   { id: 'numbers_money', label: 'দিনার-ফিলস ও দামের হিসাব বুঝতে সমস্যা' },
 ];
 
-export default function OnboardingWizard({ user, initialProfile, onComplete, saving, isEditing = false, onCancel }) {
+export default function OnboardingWizard({
+  user,
+  initialProfile,
+  onComplete,
+  saving,
+  saveError = '',
+  isEditing = false,
+  onCancel,
+}) {
   const [step, setStep] = useState(0);
   const [form, setForm] = useState({
     nativeLang: initialProfile?.nativeLang || DEFAULT_NATIVE_LANG,
@@ -109,14 +118,17 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
   const totalSteps = 5; // 4 intake steps + 1 summary
 
   const handleFinish = () => {
+    if (saving) return;
     const challengeLabel = CHALLENGES.find((c) => c.id === form.mainChallenge)?.label || '';
     const scenarioLabels = form.focusScenarios
       .map((s) => SCENARIO_OPTIONS.find((o) => o.id === s)?.label)
       .filter(Boolean)
       .join(', ');
-    const teacherMemory =
+    const safeName = truncateUtf8Bytes(form.displayName.trim() || 'বন্ধু', 72) || 'বন্ধু';
+    const timeLabel = TIME_SLOTS.find((t) => t.id === form.preferredTimeSlot)?.label || '';
+    const rawMemory =
       initialProfile?.teacherMemory ||
-      `${form.displayName || 'বন্ধু'} প্রতিদিন ${form.dailyMinutes} মিনিট (${TIME_SLOTS.find((t) => t.id === form.preferredTimeSlot)?.label || ''}) পড়বে। লক্ষ্য: ${scenarioLabels}। মূল দুর্বলতা: ${challengeLabel}।`;
+      `${safeName} প্রতিদিন ${form.dailyMinutes} মিনিট (${timeLabel}) পড়বে। লক্ষ্য: ${scenarioLabels}। দুর্বলতা: ${challengeLabel}।`;
 
     const activeSpaceId = makeSpaceId(form.nativeLang, form.targetLang) || DEFAULT_SPACE_ID;
     const existingSpace = initialProfile?.spaces?.[activeSpaceId] || {};
@@ -127,32 +139,36 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
       1,
       Math.min(30, Math.round(Number(existingSpace.currentDay ?? initialProfile?.currentDay) || 1))
     );
+    const safeConfidence = Number(existingSpace.confidenceScore || initialProfile?.confidenceScore || 12);
+    const safeSummary = truncateUtf8Bytes(existingSpace.teacherMemorySummary || rawMemory, 220);
+
+    const nextSpaceEntry = {
+      currentDay: safeCurrentDay,
+      confidenceScore: Number.isFinite(safeConfidence) ? Math.max(0, Math.min(100, safeConfidence)) : 12,
+      teacherMemorySummary: safeSummary,
+      recentCorrections: sanitizeStringList(existingSpace.recentCorrections || [], 4, 165),
+      unresolvedQuestions: sanitizeStringList(existingSpace.unresolvedQuestions || [], 3, 165),
+      updatedAt: Date.now(),
+      ...(existingSpace.learnerHarness ? { learnerHarness: existingSpace.learnerHarness } : {}),
+    };
 
     onComplete({
       ...form,
       activeSpaceId,
-      displayName: (form.displayName.trim() || 'বন্ধু').slice(0, 80),
-      workContext: String(form.workContext || '').slice(0, 200),
+      displayName: safeName,
+      workContext: truncateUtf8Bytes(form.workContext || '', 180),
       daysUntilTravel: safeDaysUntilTravel,
       dailyMinutes: Math.max(5, Math.min(180, Math.round(Number(form.dailyMinutes) || 20))),
       onboardingCompleted: true,
       currentDay: safeCurrentDay,
-      totalPracticeMinutes: initialProfile?.totalPracticeMinutes || 0,
-      streakDays: initialProfile?.streakDays || 0,
-      confidenceScore: existingSpace.confidenceScore || initialProfile?.confidenceScore || 12,
-      teacherMemory: teacherMemory.slice(0, 580),
-      teacherMemorySummary: (existingSpace.teacherMemorySummary || teacherMemory).slice(0, 240),
+      totalPracticeMinutes: Math.max(0, Number(initialProfile?.totalPracticeMinutes) || 0),
+      streakDays: Math.max(0, Math.min(5000, Math.round(Number(initialProfile?.streakDays) || 0))),
+      confidenceScore: nextSpaceEntry.confidenceScore,
+      teacherMemory: truncateUtf8Bytes(rawMemory, 540),
+      teacherMemorySummary: safeSummary,
       spaces: {
         ...(initialProfile?.spaces || {}),
-        [activeSpaceId]: {
-          ...existingSpace,
-          currentDay: safeCurrentDay,
-          confidenceScore: existingSpace.confidenceScore || initialProfile?.confidenceScore || 12,
-          teacherMemorySummary: (existingSpace.teacherMemorySummary || teacherMemory).slice(0, 240),
-          recentCorrections: existingSpace.recentCorrections || [],
-          unresolvedQuestions: existingSpace.unresolvedQuestions || [],
-          updatedAt: Date.now(),
-        },
+        [activeSpaceId]: nextSpaceEntry,
       },
       ...(initialProfile?.createdAt != null
         ? { createdAt: initialProfile.createdAt }
@@ -234,18 +250,28 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
               <div className="space-y-4">
                 {/* Language Pair Selector (Pluggable Multi-Language Foundation) */}
                 <div className="bg-[#FAF9F4] rounded-2xl p-3.5 border border-[#E6E0D3] space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#0D5B4B]">
-                    <Globe className="w-3.5 h-3.5" />
-                    আপনার শেখার ভাষা নির্বাচন করুন
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-[#0D5B4B]">
+                      <Globe className="w-3.5 h-3.5" />
+                      আপনার শেখার ভাষা (আগেই সেট করা আছে)
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-[#E3F5EE] border border-[#B5DFD2] text-[#0D5B4B] text-[10px] font-bold">
+                      সক্রিয়
+                    </span>
                   </div>
+                  <p className="text-[11px] text-[#4F635E] leading-relaxed">
+                    এখন <strong className="text-[#1A2624]">বাংলা → কুয়েতি আরবি</strong> কোর্সটি চালু আছে — এগুলো পরিবর্তন করতে হবে না। ভবিষ্যতে IELTS ইংরেজি ও আরও ভাষা যোগ হবে।
+                  </p>
                   <div className="grid sm:grid-cols-2 gap-2">
                     {nativeLangs.map((nat) => (
                       <div
                         key={nat.id}
-                        className="px-3 py-2 rounded-xl bg-white border border-[#B5DFD2] text-xs font-semibold text-[#1A2624] flex items-center justify-between"
+                        className="px-3 py-2.5 rounded-xl bg-white border border-[#B5DFD2] text-xs font-semibold text-[#1A2624] flex items-center justify-between gap-2"
                       >
                         <span>মূল ভাষা: {nat.label}</span>
-                        <Check className="w-3.5 h-3.5 text-[#0D5B4B]" />
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E3F5EE] text-[#0D5B4B] text-[10px] font-bold shrink-0">
+                          নির্বাচিত <Check className="w-3 h-3" />
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -264,17 +290,21 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
                             pack.comingSoon
                               ? 'bg-[#F4F0E5]/70 border-[#D8D1C2] text-[#4F635E] opacity-75 cursor-not-allowed'
                               : active
-                              ? 'bg-[#0D5B4B] text-white border-[#0D5B4B] cursor-pointer'
+                              ? 'bg-[#0D5B4B] text-white border-[#0D5B4B] shadow-sm cursor-pointer'
                               : 'bg-white border-[#D8D1C2] text-[#1A2624] cursor-pointer'
                           }`}
                         >
                           <span className="text-xs font-bold">{pack.labelBn}</span>
                           {pack.comingSoon ? (
-                            <span className="px-2 py-0.5 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-[10px] font-bold">
+                            <span className="px-2 py-0.5 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-[10px] font-bold shrink-0">
                               শীঘ্রই আসছে
                             </span>
                           ) : (
-                            active && <Check className="w-3.5 h-3.5" />
+                            active && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/20 text-white text-[10px] font-bold shrink-0">
+                                সক্রিয় <Check className="w-3 h-3" />
+                              </span>
+                            )
                           )}
                         </button>
                       );
@@ -568,13 +598,31 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
             )}
           </div>
 
+          {/* Save Error Banner */}
+          {saveError && (
+            <div
+              role="alert"
+              className="mt-5 rounded-2xl bg-[#FDECEC] border border-[#F5C2C2] p-3.5 text-[#9E2A2B] flex items-start gap-2.5"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs leading-relaxed">
+                <p className="font-bold">তথ্য সেভ করতে সমস্যা হয়েছে</p>
+                <p className="break-words">{saveError}</p>
+                <p className="text-[11px] opacity-90">
+                  আবার &ldquo;ভয়েস এজেন্ট শুরু করুন&rdquo; বাটনে ট্যাপ করুন। সমস্যা না গেলে এই মেসেজটি আমাকে পাঠালেই সাথে সাথে সমাধান করে দেব।
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Navigation Footer */}
           <div className="mt-7 flex items-center justify-between gap-3">
             {step > 0 ? (
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setStep((s) => s - 1)}
-                className="px-4 py-3 rounded-xl border border-[#D8D1C2] text-[#1A2624] font-semibold text-sm flex items-center gap-1.5 hover:bg-[#F3EFE6] cursor-pointer"
+                className="px-4 py-3 rounded-xl border border-[#D8D1C2] text-[#1A2624] font-semibold text-sm flex items-center gap-1.5 hover:bg-[#F3EFE6] cursor-pointer disabled:opacity-50"
               >
                 <ArrowLeft className="w-4 h-4" />
                 পিছনে

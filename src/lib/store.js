@@ -23,6 +23,122 @@ export function generateClientId(prefix = 'id') {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(ch) {
+  if (utf8Encoder) return utf8Encoder.encode(ch).length;
+  return encodeURIComponent(ch).replace(/%[A-F\d]{2}/gi, 'U').length;
+}
+
+/**
+ * Truncates a string to at most `maxBytes` UTF-8 bytes without splitting
+ * surrogate pairs or multi-byte Bengali/Arabic code points.
+ * Because every UTF-8 code point uses >= 1 byte, this also guarantees
+ * code-point count and UTF-16 `.length` remain <= `maxBytes`.
+ */
+export function truncateUtf8Bytes(value, maxBytes) {
+  const limitBytes = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  const str = String(value ?? '').trim();
+  if (!str || limitBytes === 0) return '';
+  if (str.length * 4 <= limitBytes) return str;
+
+  let totalBytes = 0;
+  let out = '';
+  for (const ch of str) {
+    const size = utf8ByteLength(ch);
+    if (totalBytes + size > limitBytes) break;
+    out += ch;
+    totalBytes += size;
+  }
+  return out.trimEnd();
+}
+
+export function sanitizeStringList(arr, maxItems, maxBytes) {
+  return Array.isArray(arr)
+    ? arr
+        .map((item) => truncateUtf8Bytes(item, maxBytes))
+        .filter(Boolean)
+        .slice(0, maxItems)
+    : [];
+}
+
+function sanitizeSpaceEntry(entry) {
+  const src = entry && typeof entry === 'object' ? entry : {};
+  const clean = {};
+  if ('learnerHarness' in src && src.learnerHarness && typeof src.learnerHarness === 'object') {
+    clean.learnerHarness = sanitizeLearnerHarness(src.learnerHarness);
+  }
+  if ('teacherMemorySummary' in src) {
+    clean.teacherMemorySummary = truncateUtf8Bytes(src.teacherMemorySummary, 230);
+  }
+  if ('recentCorrections' in src) {
+    clean.recentCorrections = sanitizeStringList(src.recentCorrections, 4, 165);
+  }
+  if ('unresolvedQuestions' in src) {
+    clean.unresolvedQuestions = sanitizeStringList(src.unresolvedQuestions, 3, 165);
+  }
+  if ('currentDay' in src && src.currentDay != null) {
+    clean.currentDay = Math.max(1, Math.min(30, Math.round(Number(src.currentDay) || 1)));
+  }
+  if ('confidenceScore' in src && src.confidenceScore != null) {
+    const score = Number(src.confidenceScore);
+    clean.confidenceScore = Number.isFinite(score) ? Math.max(0, Math.min(100, score)) : 12;
+  }
+  if ('updatedAt' in src && src.updatedAt != null) {
+    const ts = Number(src.updatedAt);
+    clean.updatedAt = Number.isFinite(ts) && ts >= 0 ? Math.min(9999999999999, Math.round(ts)) : Date.now();
+  }
+  return clean;
+}
+
+function sanitizeProfilePayload(data) {
+  const clean = { ...data };
+  if ('displayName' in clean) clean.displayName = truncateUtf8Bytes(clean.displayName, 72) || 'বন্ধু';
+  if ('workContext' in clean) clean.workContext = truncateUtf8Bytes(clean.workContext, 180);
+  if ('mainChallenge' in clean) clean.mainChallenge = truncateUtf8Bytes(clean.mainChallenge, 72);
+  if ('lastStudyDate' in clean) clean.lastStudyDate = truncateUtf8Bytes(clean.lastStudyDate, 20);
+  if ('teacherMemory' in clean) clean.teacherMemory = truncateUtf8Bytes(clean.teacherMemory, 540);
+  if ('teacherMemorySummary' in clean) {
+    clean.teacherMemorySummary = truncateUtf8Bytes(clean.teacherMemorySummary, 230);
+  }
+  if ('recentCorrections' in clean) {
+    clean.recentCorrections = sanitizeStringList(clean.recentCorrections, 4, 165);
+  }
+  if ('unresolvedQuestions' in clean) {
+    clean.unresolvedQuestions = sanitizeStringList(clean.unresolvedQuestions, 3, 165);
+  }
+  if ('learnerHarness' in clean && clean.learnerHarness && typeof clean.learnerHarness === 'object') {
+    clean.learnerHarness = sanitizeLearnerHarness(clean.learnerHarness);
+  }
+  if ('currentDay' in clean && clean.currentDay != null) {
+    clean.currentDay = Math.max(1, Math.min(30, Math.round(Number(clean.currentDay) || 1)));
+  }
+  if ('dailyMinutes' in clean && clean.dailyMinutes != null) {
+    clean.dailyMinutes = Math.max(5, Math.min(180, Math.round(Number(clean.dailyMinutes) || 20)));
+  }
+  if ('daysUntilTravel' in clean && clean.daysUntilTravel != null) {
+    const days = Number(clean.daysUntilTravel);
+    clean.daysUntilTravel = Number.isFinite(days) ? Math.max(0, Math.min(365, Math.round(days))) : 30;
+  }
+  if ('streakDays' in clean && clean.streakDays != null) {
+    clean.streakDays = Math.max(0, Math.min(5000, Math.round(Number(clean.streakDays) || 0)));
+  }
+  if ('confidenceScore' in clean && clean.confidenceScore != null) {
+    const score = Number(clean.confidenceScore);
+    clean.confidenceScore = Number.isFinite(score) ? Math.max(0, Math.min(100, score)) : 12;
+  }
+  if ('spaces' in clean && clean.spaces && typeof clean.spaces === 'object') {
+    const nextSpaces = {};
+    for (const [k, v] of Object.entries(clean.spaces).slice(0, 6)) {
+      if (/^[a-z0-9][a-z0-9_-]*$/.test(k) && k.length <= 40 && v && typeof v === 'object') {
+        nextSpaces[k] = sanitizeSpaceEntry(v);
+      }
+    }
+    clean.spaces = nextSpaces;
+  }
+  return clean;
+}
+
 export async function getLearnerProfile(uid) {
   const path = `learnerProfiles/${uid}`;
   try {
@@ -36,11 +152,11 @@ export async function getLearnerProfile(uid) {
 export async function saveLearnerProfile(uid, data) {
   const path = `learnerProfiles/${uid}`;
   try {
-    const payload = {
+    const payload = sanitizeProfilePayload({
       ...data,
       ownerId: uid,
       updatedAt: Date.now(),
-    };
+    });
     await setDoc(doc(db, 'learnerProfiles', uid), payload, { merge: true });
     return payload;
   } catch (err) {
@@ -50,31 +166,14 @@ export async function saveLearnerProfile(uid, data) {
 
 export function sanitizeLearnerHarness(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const cleanList = (arr, maxItems, maxLen) =>
-    Array.isArray(arr)
-      ? arr
-          .map((item) => String(item ?? '').trim().slice(0, maxLen))
-          .filter(Boolean)
-          .slice(0, maxItems)
-      : [];
-
   return {
-    weakSounds: cleanList(src.weakSounds, 6, 80),
-    masteredPatterns: cleanList(src.masteredPatterns, 8, 80),
-    learningStyleNotes: String(src.learningStyleNotes || '').trim().slice(0, 200),
-    nextSessionFocus: String(src.nextSessionFocus || '').trim().slice(0, 200),
-    personalGuardrails: cleanList(src.personalGuardrails, 4, 120),
+    weakSounds: sanitizeStringList(src.weakSounds, 6, 72),
+    masteredPatterns: sanitizeStringList(src.masteredPatterns, 8, 72),
+    learningStyleNotes: truncateUtf8Bytes(src.learningStyleNotes, 180),
+    nextSessionFocus: truncateUtf8Bytes(src.nextSessionFocus, 180),
+    personalGuardrails: sanitizeStringList(src.personalGuardrails, 4, 108),
     updatedAt: Date.now(),
   };
-}
-
-export function sanitizeStringList(arr, maxItems, maxLen) {
-  return Array.isArray(arr)
-    ? arr
-        .map((item) => String(item ?? '').trim().slice(0, maxLen))
-        .filter(Boolean)
-        .slice(0, maxItems)
-    : [];
 }
 
 /**
@@ -91,29 +190,31 @@ export function mergeStructuredMemory(profile, { spaceId = DEFAULT_SPACE_ID, tea
   const prevCorrections = sanitizeStringList(
     existingSpace.recentCorrections || profile?.recentCorrections || [],
     4,
-    180
+    165
   );
-  const nextCorrections = recentCorrection
-    ? [String(recentCorrection).trim().slice(0, 180), ...prevCorrections.filter((c) => c !== recentCorrection)].slice(0, 4)
+  const cleanCorrection = truncateUtf8Bytes(recentCorrection, 165);
+  const nextCorrections = cleanCorrection
+    ? [cleanCorrection, ...prevCorrections.filter((c) => c !== cleanCorrection)].slice(0, 4)
     : prevCorrections;
 
   const prevQuestions = sanitizeStringList(
     existingSpace.unresolvedQuestions || profile?.unresolvedQuestions || [],
     3,
-    180
+    165
   );
-  const nextQuestions = unresolvedQuestion
-    ? [String(unresolvedQuestion).trim().slice(0, 180), ...prevQuestions.filter((q) => q !== unresolvedQuestion)].slice(0, 3)
+  const cleanQuestion = truncateUtf8Bytes(unresolvedQuestion, 165);
+  const nextQuestions = cleanQuestion
+    ? [cleanQuestion, ...prevQuestions.filter((q) => q !== cleanQuestion)].slice(0, 3)
     : prevQuestions;
 
-  const nextSummary = String(teacherMemoryNote || prevSummary || '').trim().slice(0, 240);
+  const nextSummary = truncateUtf8Bytes(teacherMemoryNote || prevSummary || '', 230);
 
   return {
     teacherMemorySummary: nextSummary,
     recentCorrections: nextCorrections,
     unresolvedQuestions: nextQuestions,
     spacePatch: {
-      ...existingSpace,
+      ...sanitizeSpaceEntry(existingSpace),
       teacherMemorySummary: nextSummary,
       recentCorrections: nextCorrections,
       unresolvedQuestions: nextQuestions,
@@ -190,10 +291,10 @@ export async function upsertPhraseProgress(
         )
       ),
       lastScore: Math.max(0, Math.min(100, Math.round(Number(score) || 0))),
-      mistakeNote: String(mistakeNote || '').slice(0, 240),
+      mistakeNote: truncateUtf8Bytes(mistakeNote, 230),
       nextReviewAt: now + nextIntervalMs,
       updatedAt: now,
-      ...(turnId ? { lastAttemptTurnId: String(turnId).slice(0, 100) } : {}),
+      ...(turnId ? { lastAttemptTurnId: truncateUtf8Bytes(turnId, 96) } : {}),
     };
     await setDoc(doc(db, 'phraseProgress', docId), payload, { merge: true });
     return payload;
@@ -210,13 +311,13 @@ export async function logPracticeSession(uid, session) {
       ownerId: uid,
       spaceId: session.spaceId || DEFAULT_SPACE_ID,
       dayNumber: Math.max(1, Math.min(30, Math.round(Number(session.dayNumber) || 1))),
-      topic: String(session.topic || '').slice(0, 120),
+      topic: truncateUtf8Bytes(session.topic, 110),
       mode: session.mode || 'voice_lesson',
       durationMinutes: Math.max(1, Math.min(300, Math.round(Number(session.durationMinutes) || 1))),
       practicedCount: Math.max(0, Math.min(500, Math.round(Number(session.practicedCount) || 0))),
       masteredCount: Math.max(0, Math.min(500, Math.round(Number(session.masteredCount) || 0))),
-      weakPhrases: Array.isArray(session.weakPhrases) ? session.weakPhrases.slice(0, 10) : [],
-      teacherFeedback: String(session.teacherFeedback || '').slice(0, 390),
+      weakPhrases: sanitizeStringList(session.weakPhrases || [], 10, 100),
+      teacherFeedback: truncateUtf8Bytes(session.teacherFeedback, 370),
       createdAt: Number(session.createdAt) || Date.now(),
     };
     // Idempotent setDoc prevents duplicate session logs on retry
@@ -273,10 +374,10 @@ function sanitizeWordBreakdown(arr) {
     .filter((w) => w && (w.ar || w.meaning))
     .slice(0, 10)
     .map((w) => ({
-      ar: String(w.ar || '').slice(0, 60),
-      arPlain: String(w.arPlain || '').slice(0, 60),
-      bn: String(w.bn || '').slice(0, 60),
-      meaning: String(w.meaning || '').slice(0, 80),
+      ar: truncateUtf8Bytes(w.ar, 54),
+      arPlain: truncateUtf8Bytes(w.arPlain, 54),
+      bn: truncateUtf8Bytes(w.bn, 54),
+      meaning: truncateUtf8Bytes(w.meaning, 72),
     }));
 }
 
@@ -297,12 +398,12 @@ export async function saveChatTurn(uid, turn) {
       dayNumber: Math.max(1, Math.min(30, Math.round(Number(turn.dayNumber) || 1))),
       role: turn.role === 'user' ? 'user' : 'assistant',
       // Keep banglaText clean — NEVER flatten wordBreakdown into banglaText!
-      banglaText: String(turn.banglaText || '...').slice(0, 1450) || '...',
-      arabicHarakat: String(turn.arabicHarakat || '').slice(0, 380),
-      arabicPlain: String(turn.arabicPlain || '').slice(0, 380),
-      banglaPronunciation: String(turn.banglaPronunciation || '').slice(0, 380),
-      banglaMeaning: String(turn.banglaMeaning || '').slice(0, 380),
-      dialectNote: String(turn.dialectNote || '').slice(0, 480),
+      banglaText: truncateUtf8Bytes(turn.banglaText || '...', 1400) || '...',
+      arabicHarakat: truncateUtf8Bytes(turn.arabicHarakat, 360),
+      arabicPlain: truncateUtf8Bytes(turn.arabicPlain, 360),
+      banglaPronunciation: truncateUtf8Bytes(turn.banglaPronunciation, 360),
+      banglaMeaning: truncateUtf8Bytes(turn.banglaMeaning, 360),
+      dialectNote: truncateUtf8Bytes(turn.dialectNote, 450),
       engineMode,
       turnStatus,
       createdAt: Number(turn.createdAt) || Date.now(),

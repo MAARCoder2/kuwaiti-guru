@@ -44,6 +44,7 @@ import {
   logPracticeSession,
   computeUpdatedStreak,
   getTodayISO,
+  truncateUtf8Bytes,
 } from '../lib/store';
 import { AgentModeOverlay } from './AgentModeOverlay';
 
@@ -545,7 +546,7 @@ export default function VoiceTeacherView({
           unresolvedQuestion: data.unresolvedQuestion,
         });
         const profilePatch = {
-          teacherMemory: mem.teacherMemorySummary.slice(0, 580),
+          teacherMemory: truncateUtf8Bytes(mem.teacherMemorySummary, 540),
           teacherMemorySummary: mem.teacherMemorySummary,
           recentCorrections: mem.recentCorrections,
           unresolvedQuestions: mem.unresolvedQuestions,
@@ -968,15 +969,15 @@ export default function VoiceTeacherView({
       lastStudyDate: getTodayISO(),
       confidenceScore: newConfidence,
       currentDay: nextDay,
-      teacherMemory: sessionSummary.slice(0, 580),
-      teacherMemorySummary: sessionSummary.slice(0, 240),
+      teacherMemory: truncateUtf8Bytes(sessionSummary, 540),
+      teacherMemorySummary: truncateUtf8Bytes(sessionSummary, 220),
       spaces: {
         ...(profileRef.current?.spaces || {}),
         [effectiveSpaceId]: {
           ...existingSpace,
           currentDay: nextDay,
           confidenceScore: newConfidence,
-          teacherMemorySummary: sessionSummary.slice(0, 240),
+          teacherMemorySummary: truncateUtf8Bytes(sessionSummary, 220),
           updatedAt: Date.now(),
         },
       },
