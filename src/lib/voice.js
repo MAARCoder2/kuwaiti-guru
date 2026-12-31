@@ -600,7 +600,158 @@ export function speakTutorTurn({ banglaText, arabicPlain, arabicRate = 0.82, onS
   return { playedBangla: bnChunks.length > 0, playedArabic: Boolean(cleanAr) };
 }
 
+export function getActiveAudioPlaybackProgress() {
+  if (!sharedAudioEl) {
+    return { currentTime: 0, duration: 0, ratio: 0, isPlaying: false };
+  }
+  const currentTime = Number(sharedAudioEl.currentTime) || 0;
+  const duration = Number.isFinite(sharedAudioEl.duration) ? Number(sharedAudioEl.duration) : 0;
+  const isPlaying = !sharedAudioEl.paused && !sharedAudioEl.ended;
+  const ratio = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
+  return { currentTime, duration, ratio, isPlaying };
+}
+
+/**
+ * Tiny soft acknowledgment chime (~90ms) when recording finishes so silence feels intentional.
+ * Never touches mic streams and auto-closes its short-lived AudioContext.
+ */
+export function playAckChime() {
+  if (typeof window === 'undefined') return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  try {
+    const ctx = new AC();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(587.33, ctx.currentTime); // D5 soft warm chime
+    osc.frequency.exponentialRampToValueAtTime(783.99, ctx.currentTime + 0.08); // G5
+    gain.gain.setValueAtTime(0.001, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.11);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.12);
+    setTimeout(() => {
+      try {
+        ctx.close?.();
+      } catch {}
+    }, 220);
+  } catch {}
+}
+
+let sharedPlaySeq = 0;
+
+/**
+ * Shared cached Gemini Native TTS player used by both VoiceTeacherView and RevisionView.
+ * Guarantees 0 extra API calls on replay / 0.72x slow replay and graceful fallback on 429/offline.
+ */
+export async function playOrGenerateCachedSpeech({
+  cacheKey,
+  text,
+  ttsFn,
+  playbackRate = 1.0,
+  fallbackLang = 'ar-KW',
+  fallbackText = '',
+  onModeChange,
+  onStart,
+  onEnd,
+  onMetrics,
+} = {}) {
+  const reqId = (sharedPlaySeq += 1);
+  const existingUrl = getCachedAudioUrl(cacheKey);
+  if (existingUrl) {
+    onModeChange?.('gemini');
+    onMetrics?.({ ttsMs: 0, cacheHit: true });
+    const ok = playAudioUrl(existingUrl, {
+      playbackRate,
+      onStart,
+      onEnd,
+      onError: () => {
+        onModeChange?.('local');
+        speakText(fallbackText || text, {
+          lang: fallbackLang,
+          rate: playbackRate < 0.9 ? 0.58 : 0.84,
+          onEnd,
+        });
+      },
+    });
+    if (ok) return { ok: true, cacheHit: true, mode: 'gemini' };
+  }
+
+  if (typeof ttsFn === 'function') {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const ttsRes = await ttsFn();
+    const ttsMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    onMetrics?.({ ttsMs, cacheHit: false });
+
+    if (sharedPlaySeq !== reqId) {
+      if (onEnd) onEnd();
+      return { ok: false, cancelled: true };
+    }
+
+    if (ttsRes?.ok && ttsRes.base64) {
+      try {
+        const wavUrl = pcmOrWavBase64ToUrl(ttsRes.base64, ttsRes.mimeType);
+        setCachedAudioUrl(cacheKey, wavUrl);
+        onModeChange?.('gemini');
+        playAudioUrl(wavUrl, {
+          playbackRate,
+          onStart,
+          onEnd,
+          onError: () => {
+            onModeChange?.('local');
+            speakText(fallbackText || text, {
+              lang: fallbackLang,
+              rate: playbackRate < 0.9 ? 0.58 : 0.84,
+              onEnd,
+            });
+          },
+        });
+        return { ok: true, cacheHit: false, mode: 'gemini', ttsMs };
+      } catch {}
+    } else if (ttsRes) {
+      onModeChange?.(ttsRes.status === 429 ? 'quota' : 'local');
+    }
+  } else {
+    onModeChange?.('local');
+  }
+
+  if (sharedPlaySeq !== reqId) {
+    if (onEnd) onEnd();
+    return { ok: false, cancelled: true };
+  }
+
+  if (fallbackLang === 'tutor') {
+    speakTutorTurn({
+      banglaText: fallbackText || text,
+      arabicPlain: '',
+      onStart,
+      onEnd,
+    });
+  } else {
+    if (onStart) onStart();
+    speakText(fallbackText || text, {
+      lang: fallbackLang,
+      rate: playbackRate < 0.9 ? 0.58 : 0.84,
+      onEnd,
+    });
+  }
+  return { ok: false, fallback: true, mode: 'local' };
+}
+
+export function cancelPendingSpeechRequests() {
+  sharedPlaySeq += 1;
+}
+
 export function stopSpeaking() {
+  const progress = getActiveAudioPlaybackProgress();
+  const speechActive =
+    typeof window !== 'undefined' &&
+    Boolean(window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending));
+  const wasPlaying = progress.isPlaying || speechActive;
+
   clearWatchdog();
   activeSpeechToken += 1;
   if (sharedAudioEl) {
@@ -616,6 +767,7 @@ export function stopSpeaking() {
       window.speechSynthesis.cancel();
     } catch {}
   }
+  return { ...progress, wasPlaying };
 }
 
 // ---------- One-Time Mic Permission Helpers ----------

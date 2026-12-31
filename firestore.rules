@@ -6,8 +6,8 @@ rules_version = '2';
 //    - displayName: string (optional, <= 80)
 //    - email: string (optional, <= 254)
 //    - onboardingCompleted: bool (required)
-//    - daysUntilTravel: number (optional, 0..365)
-//    - dailyMinutes: number (required, 5..180)
+//    - daysUntilTravel: int (optional, 0..365)
+//    - dailyMinutes: int (required, 5..180)
 //    - preferredTimeSlot: string (optional, morning|afternoon|evening|night)
 //    - arabicLevel: string (optional, none|quran_reader|basic_words)
 //    - knownLanguages: list (optional, <= 10)
@@ -17,44 +17,55 @@ rules_version = '2';
 //    - voiceComfort: string (optional, voice_first|listen_then_speak|text_friendly)
 //    - mainChallenge: string (optional, <= 80)
 //    - workContext: string (optional, <= 200)
-//    - currentDay: number (required, 1..30)
+//    - currentDay: int (required, 1..30)
 //    - totalPracticeMinutes: number (optional, 0..100000)
-//    - streakDays: number (optional, 0..5000)
+//    - streakDays: int (optional, 0..5000)
 //    - lastStudyDate: string (optional, <= 20)
 //    - confidenceScore: number (optional, 0..100)
 //    - teacherMemory: string (optional, <= 600)
 //    - learnerHarness: map (optional: weakSounds<=6, masteredPatterns<=8, learningStyleNotes<=200, nextSessionFocus<=200, personalGuardrails<=4, updatedAt)
+//    - nativeLang: string (optional, <= 16)
+//    - targetLang: string (optional, <= 24)
+//    - activeSpaceId: string (optional, valid space key: ^[a-z0-9][a-z0-9_-]*$, <= 40)
+//    - teacherMemorySummary: string (optional, <= 260)
+//    - recentCorrections: list<string> (optional, <= 4 items, each <= 180)
+//    - unresolvedQuestions: list<string> (optional, <= 3 items, each <= 180)
+//    - spaces: map (optional, <= 6 bounded space keys; each entry hasOnly learnerHarness, teacherMemorySummary, recentCorrections, unresolvedQuestions, currentDay, confidenceScore, updatedAt)
 //    - createdAt: number (optional, immutable)
 //    - updatedAt: number (optional)
 //
 // 2. phraseProgress/{progressId} (ID: {uid}_{phraseId})
 //    - ownerId: string (required, immutable, == auth.uid)
+//    - spaceId: string (optional, valid space key <= 40; write-once backfill allowed on legacy docs without spaceId, immutable once set)
 //    - phraseId: string (required, immutable, <= 80)
-//    - dayNumber: number (required, immutable, 1..30)
+//    - dayNumber: int (required, immutable, 1..30)
 //    - status: string (required, new|learning|weak|mastered)
-//    - attempts: number (required, 0..10000)
-//    - correctCount: number (required, 0..10000)
+//    - attempts: int (required, 0..10000)
+//    - correctCount: int (required, 0..10000, <= attempts)
 //    - lastScore: number (optional, 0..100)
 //    - mistakeNote: string (optional, <= 250)
+//    - lastAttemptTurnId: string (optional, <= 100)
 //    - nextReviewAt: number (optional)
 //    - updatedAt: number (optional)
 //
 // 3. practiceSessions/{sessionId}
 //    - ownerId: string (required, immutable, == auth.uid)
-//    - dayNumber: number (required, 1..30)
+//    - spaceId: string (optional, valid space key <= 40)
+//    - dayNumber: int (required, 1..30)
 //    - topic: string (optional, <= 120)
 //    - mode: string (required, voice_lesson|roleplay|revision|quiz)
-//    - durationMinutes: number (required, 1..300)
-//    - practicedCount: number (optional, 0..500)
-//    - masteredCount: number (optional, 0..500)
+//    - durationMinutes: int (required, 1..300)
+//    - practicedCount: int (optional, 0..500)
+//    - masteredCount: int (optional, 0..500)
 //    - weakPhrases: list (optional, <= 15)
 //    - teacherFeedback: string (optional, <= 400)
 //    - createdAt: number (required)
 //
 // 4. chatTurns/{turnId}
 //    - ownerId: string (required, immutable, == auth.uid)
-//    - dayNumber: number (required, 1..30)
-//    - role: string (required, user|assistant)
+//    - spaceId: string (optional, valid space key <= 40, immutable on update)
+//    - dayNumber: int (required, immutable on update, 1..30)
+//    - role: string (required, immutable on update, user|assistant)
 //    - banglaText: string (required, <= 1500)
 //    - arabicHarakat: string (optional, <= 400)
 //    - arabicPlain: string (optional, <= 400)
@@ -62,13 +73,24 @@ rules_version = '2';
 //    - banglaMeaning: string (optional, <= 400)
 //    - dialectNote: string (optional, <= 500)
 //    - engineMode: string (optional, gemini|builtin|user)
-//    - createdAt: number (required)
+//    - turnStatus: string (optional, pending|delivered|interrupted|failed)
+//    - heardRatio: number (optional, 0..1)
+//    - wordBreakdown: list<map> (optional, <= 10 items; each map hasOnly ar<=60, arPlain<=60, bn<=60, meaning<=80)
+//    - createdAt: number (required, immutable on update)
+//
+// 5. userRoles/{uid} (ID: Firebase Auth UID, server-managed)
+//    - Read-only for the owning user (`get` only); no client list or writes.
+//
+// 6. usageQuota/{document=**} (server-side Upstash Redis is the source of truth)
+//    - Explicitly denied for all client reads and writes.
 //
 // Access Matrix:
 // - learnerProfiles/{uid}: get/delete by owner only; list denied; create/update by owner with schema validation and immutable ownerId/createdAt.
-// - phraseProgress/{progressId}: get/list/create/update/delete by owner only (resource.data.ownerId == request.auth.uid) with schema validation.
-// - practiceSessions/{sessionId}: get/list/create/delete by owner only; update denied (immutable log).
-// - chatTurns/{turnId}: get/list/create/delete by owner only; update denied (immutable history).
+// - phraseProgress/{progressId}: get/list/create/update/delete by owner only (resource.data.ownerId == request.auth.uid) with schema validation, correctCount<=attempts, immutable ownerId/phraseId/dayNumber, and write-once spaceId.
+// - practiceSessions/{sessionId}: get/list/create/delete by owner only; update allowed only for exact 0-key no-op idempotent retries.
+// - chatTurns/{turnId}: get/list/create/delete by owner only; update by owner strictly limited to affectedKeys().hasOnly(['turnStatus', 'heardRatio']) (permits status updates and exact 0-key no-op retries) with immutable ownerId/createdAt/dayNumber/role/spaceId.
+// - userRoles/{uid}: get by owner only; list/create/update/delete denied.
+// - usageQuota/{document=**}: all reads and writes explicitly denied.
 // - All other paths: denied by default.
 
 service cloud.firestore {
@@ -97,25 +119,49 @@ service cloud.firestore {
       return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
     }
 
+    function isOptInt(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
     function isOptList(data, field, maxSize) {
       return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
     }
 
-    function isOptBoundedStrItem(lst, idx, maxLen) {
-      return lst.size() <= idx || (lst[idx] is string && lst[idx].size() <= maxLen);
+    function isValidStrList3(lst, maxLen) {
+      return lst is list && lst.size() <= 3
+        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
+        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
+        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen));
     }
 
-    function isValidShortStringList(lst, maxSize, maxItemLen) {
-      return lst is list
-        && lst.size() <= maxSize
-        && isOptBoundedStrItem(lst, 0, maxItemLen)
-        && isOptBoundedStrItem(lst, 1, maxItemLen)
-        && isOptBoundedStrItem(lst, 2, maxItemLen)
-        && isOptBoundedStrItem(lst, 3, maxItemLen)
-        && isOptBoundedStrItem(lst, 4, maxItemLen)
-        && isOptBoundedStrItem(lst, 5, maxItemLen)
-        && isOptBoundedStrItem(lst, 6, maxItemLen)
-        && isOptBoundedStrItem(lst, 7, maxItemLen);
+    function isValidStrList4(lst, maxLen) {
+      return lst is list && lst.size() <= 4
+        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
+        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
+        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen))
+        && (lst.size() <= 3 || (lst[3] is string && lst[3].size() <= maxLen));
+    }
+
+    function isValidStrList6(lst, maxLen) {
+      return lst is list && lst.size() <= 6
+        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
+        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
+        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen))
+        && (lst.size() <= 3 || (lst[3] is string && lst[3].size() <= maxLen))
+        && (lst.size() <= 4 || (lst[4] is string && lst[4].size() <= maxLen))
+        && (lst.size() <= 5 || (lst[5] is string && lst[5].size() <= maxLen));
+    }
+
+    function isValidStrList8(lst, maxLen) {
+      return lst is list && lst.size() <= 8
+        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
+        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
+        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen))
+        && (lst.size() <= 3 || (lst[3] is string && lst[3].size() <= maxLen))
+        && (lst.size() <= 4 || (lst[4] is string && lst[4].size() <= maxLen))
+        && (lst.size() <= 5 || (lst[5] is string && lst[5].size() <= maxLen))
+        && (lst.size() <= 6 || (lst[6] is string && lst[6].size() <= maxLen))
+        && (lst.size() <= 7 || (lst[7] is string && lst[7].size() <= maxLen));
     }
 
     function isValidLearnerHarness(h) {
@@ -124,12 +170,131 @@ service cloud.firestore {
           'weakSounds', 'masteredPatterns', 'learningStyleNotes',
           'nextSessionFocus', 'personalGuardrails', 'updatedAt'
         ])
-        && (!('weakSounds' in h) || isValidShortStringList(h.weakSounds, 6, 80))
-        && (!('masteredPatterns' in h) || isValidShortStringList(h.masteredPatterns, 8, 80))
+        && (!('weakSounds' in h) || isValidStrList6(h.weakSounds, 80))
+        && (!('masteredPatterns' in h) || isValidStrList8(h.masteredPatterns, 80))
         && isOptString(h, 'learningStyleNotes', 200)
         && isOptString(h, 'nextSessionFocus', 200)
-        && (!('personalGuardrails' in h) || isValidShortStringList(h.personalGuardrails, 4, 120))
+        && (!('personalGuardrails' in h) || isValidStrList4(h.personalGuardrails, 120))
         && isOptNumber(h, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidSpaceKey(k) {
+      return k is string
+        && k.size() >= 1
+        && k.size() <= 40
+        && k.matches("^[a-z0-9][a-z0-9_-]*$");
+    }
+
+    function isValidSpaceEntry(entry) {
+      return entry is map
+        && entry.keys().hasOnly([
+          'learnerHarness', 'teacherMemorySummary', 'recentCorrections',
+          'unresolvedQuestions', 'currentDay', 'confidenceScore', 'updatedAt'
+        ])
+        && (!('learnerHarness' in entry) || isValidLearnerHarness(entry.learnerHarness))
+        && isOptString(entry, 'teacherMemorySummary', 260)
+        && (!('recentCorrections' in entry) || isValidStrList4(entry.recentCorrections, 180))
+        && (!('unresolvedQuestions' in entry) || isValidStrList3(entry.unresolvedQuestions, 180))
+        && isOptInt(entry, 'currentDay', 1, 30)
+        && isOptNumber(entry, 'confidenceScore', 0, 100)
+        && isOptNumber(entry, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidSpaceEntryOnUpdate(entry, prevEntry) {
+      return entry is map
+        && entry.keys().hasOnly([
+          'learnerHarness', 'teacherMemorySummary', 'recentCorrections',
+          'unresolvedQuestions', 'currentDay', 'confidenceScore', 'updatedAt'
+        ])
+        && (!('learnerHarness' in entry)
+          || ('learnerHarness' in prevEntry && entry.learnerHarness == prevEntry.learnerHarness)
+          || isValidLearnerHarness(entry.learnerHarness))
+        && isOptString(entry, 'teacherMemorySummary', 260)
+        && (!('recentCorrections' in entry)
+          || ('recentCorrections' in prevEntry && entry.recentCorrections == prevEntry.recentCorrections)
+          || isValidStrList4(entry.recentCorrections, 180))
+        && (!('unresolvedQuestions' in entry)
+          || ('unresolvedQuestions' in prevEntry && entry.unresolvedQuestions == prevEntry.unresolvedQuestions)
+          || isValidStrList3(entry.unresolvedQuestions, 180))
+        && isOptInt(entry, 'currentDay', 1, 30)
+        && isOptNumber(entry, 'confidenceScore', 0, 100)
+        && isOptNumber(entry, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isOptValidSpaceAt(spaces, keys, idx) {
+      return keys.size() <= idx
+        || (isValidSpaceKey(keys[idx]) && isValidSpaceEntry(spaces[keys[idx]]));
+    }
+
+    function isValidSpacesEntries(spaces, keys) {
+      return isOptValidSpaceAt(spaces, keys, 0)
+        && isOptValidSpaceAt(spaces, keys, 1)
+        && isOptValidSpaceAt(spaces, keys, 2)
+        && isOptValidSpaceAt(spaces, keys, 3)
+        && isOptValidSpaceAt(spaces, keys, 4)
+        && isOptValidSpaceAt(spaces, keys, 5);
+    }
+
+    function isValidSpacesMap(spaces) {
+      return spaces is map
+        && spaces.size() <= 6
+        && isValidSpacesEntries(spaces, spaces.keys());
+    }
+
+    function isOptValidChangedSpaceAt(spaces, prevSpaces, keys, idx) {
+      return keys.size() <= idx
+        || (keys[idx] in prevSpaces && spaces[keys[idx]] == prevSpaces[keys[idx]])
+        || (isValidSpaceKey(keys[idx])
+          && ((keys[idx] in prevSpaces && prevSpaces[keys[idx]] is map
+              && isValidSpaceEntryOnUpdate(spaces[keys[idx]], prevSpaces[keys[idx]]))
+            || (!(keys[idx] in prevSpaces && prevSpaces[keys[idx]] is map)
+              && isValidSpaceEntry(spaces[keys[idx]]))));
+    }
+
+    function isValidSpacesMapOnUpdate(spaces, prevSpaces, keys) {
+      return spaces is map
+        && spaces.size() <= 6
+        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 0)
+        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 1)
+        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 2)
+        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 3)
+        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 4)
+        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 5);
+    }
+
+    function isValidSpacesUpdate(nextData, prevData) {
+      return !('spaces' in nextData)
+        || !nextData.diff(prevData).affectedKeys().hasAny(['spaces'])
+        || (!('spaces' in prevData) && isValidSpacesMap(nextData.spaces))
+        || (('spaces' in prevData) && prevData.spaces is map && isValidSpacesMapOnUpdate(nextData.spaces, prevData.spaces, nextData.spaces.keys()));
+    }
+
+    function isValidWordBreakdownItem(item) {
+      return item is map
+        && item.keys().hasOnly(['ar', 'arPlain', 'bn', 'meaning'])
+        && isOptString(item, 'ar', 60)
+        && isOptString(item, 'arPlain', 60)
+        && isOptString(item, 'bn', 60)
+        && isOptString(item, 'meaning', 80);
+    }
+
+    function isOptValidWordBreakdownAt(lst, idx) {
+      return lst.size() <= idx || isValidWordBreakdownItem(lst[idx]);
+    }
+
+    function isValidWordBreakdown(lst) {
+      return lst is list
+        && lst.size() <= 10
+        && isOptValidWordBreakdownAt(lst, 0)
+        && isOptValidWordBreakdownAt(lst, 1)
+        && isOptValidWordBreakdownAt(lst, 2)
+        && isOptValidWordBreakdownAt(lst, 3)
+        && isOptValidWordBreakdownAt(lst, 4)
+        && isOptValidWordBreakdownAt(lst, 5)
+        && isOptValidWordBreakdownAt(lst, 6)
+        && isOptValidWordBreakdownAt(lst, 7)
+        && isOptValidWordBreakdownAt(lst, 8)
+        && isOptValidWordBreakdownAt(lst, 9);
     }
 
     function isValidLearnerProfile(data) {
@@ -142,15 +307,17 @@ service cloud.firestore {
           'mainChallenge', 'workContext', 'currentDay',
           'totalPracticeMinutes', 'streakDays', 'lastStudyDate',
           'confidenceScore', 'teacherMemory', 'learnerHarness',
-          'createdAt', 'updatedAt'
+          'nativeLang', 'targetLang', 'activeSpaceId',
+          'teacherMemorySummary', 'recentCorrections', 'unresolvedQuestions',
+          'spaces', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
         && data.onboardingCompleted is bool
-        && data.currentDay is number && data.currentDay >= 1 && data.currentDay <= 30
-        && data.dailyMinutes is number && data.dailyMinutes >= 5 && data.dailyMinutes <= 180
+        && data.currentDay is int && data.currentDay >= 1 && data.currentDay <= 30
+        && data.dailyMinutes is int && data.dailyMinutes >= 5 && data.dailyMinutes <= 180
         && isOptString(data, 'displayName', 80)
         && (!('email' in data) || data.email == '' || isValidEmail(data.email))
-        && isOptNumber(data, 'daysUntilTravel', 0, 365)
+        && isOptInt(data, 'daysUntilTravel', 0, 365)
         && (!('preferredTimeSlot' in data) || data.preferredTimeSlot in ['morning', 'afternoon', 'evening', 'night'])
         && (!('arabicLevel' in data) || data.arabicLevel in ['none', 'quran_reader', 'basic_words'])
         && isOptList(data, 'knownLanguages', 10)
@@ -161,11 +328,18 @@ service cloud.firestore {
         && isOptString(data, 'mainChallenge', 80)
         && isOptString(data, 'workContext', 200)
         && isOptNumber(data, 'totalPracticeMinutes', 0, 100000)
-        && isOptNumber(data, 'streakDays', 0, 5000)
+        && isOptInt(data, 'streakDays', 0, 5000)
         && isOptString(data, 'lastStudyDate', 20)
         && isOptNumber(data, 'confidenceScore', 0, 100)
         && isOptString(data, 'teacherMemory', 600)
         && (!('learnerHarness' in data) || isValidLearnerHarness(data.learnerHarness))
+        && isOptString(data, 'nativeLang', 16)
+        && isOptString(data, 'targetLang', 24)
+        && (!('activeSpaceId' in data) || isValidSpaceKey(data.activeSpaceId))
+        && isOptString(data, 'teacherMemorySummary', 260)
+        && (!('recentCorrections' in data) || isValidStrList4(data.recentCorrections, 180))
+        && (!('unresolvedQuestions' in data) || isValidStrList3(data.unresolvedQuestions, 180))
+        && (!('spaces' in data) || (data.spaces is map && data.spaces.size() <= 6))
         && isOptNumber(data, 'createdAt', 0, 9999999999999)
         && isOptNumber(data, 'updatedAt', 0, 9999999999999);
     }
@@ -173,18 +347,21 @@ service cloud.firestore {
     function isValidPhraseProgress(data) {
       return data.keys().hasAll(['ownerId', 'phraseId', 'dayNumber', 'status', 'attempts', 'correctCount'])
         && data.keys().hasOnly([
-          'ownerId', 'phraseId', 'dayNumber', 'status',
+          'ownerId', 'spaceId', 'phraseId', 'dayNumber', 'status',
           'attempts', 'correctCount', 'lastScore', 'mistakeNote',
-          'nextReviewAt', 'updatedAt'
+          'lastAttemptTurnId', 'nextReviewAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
+        && (!('spaceId' in data) || isValidSpaceKey(data.spaceId))
         && data.phraseId is string && data.phraseId.size() >= 1 && data.phraseId.size() <= 80
-        && data.dayNumber is number && data.dayNumber >= 1 && data.dayNumber <= 30
+        && data.dayNumber is int && data.dayNumber >= 1 && data.dayNumber <= 30
         && data.status in ['new', 'learning', 'weak', 'mastered']
-        && data.attempts is number && data.attempts >= 0 && data.attempts <= 10000
-        && data.correctCount is number && data.correctCount >= 0 && data.correctCount <= 10000
+        && data.attempts is int && data.attempts >= 0 && data.attempts <= 10000
+        && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 10000
+        && data.correctCount <= data.attempts
         && isOptNumber(data, 'lastScore', 0, 100)
         && isOptString(data, 'mistakeNote', 250)
+        && isOptString(data, 'lastAttemptTurnId', 100)
         && isOptNumber(data, 'nextReviewAt', 0, 9999999999999)
         && isOptNumber(data, 'updatedAt', 0, 9999999999999);
     }
@@ -192,17 +369,18 @@ service cloud.firestore {
     function isValidPracticeSession(data) {
       return data.keys().hasAll(['ownerId', 'dayNumber', 'mode', 'durationMinutes', 'createdAt'])
         && data.keys().hasOnly([
-          'ownerId', 'dayNumber', 'topic', 'mode', 'durationMinutes',
+          'ownerId', 'spaceId', 'dayNumber', 'topic', 'mode', 'durationMinutes',
           'practicedCount', 'masteredCount', 'weakPhrases',
           'teacherFeedback', 'createdAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
-        && data.dayNumber is number && data.dayNumber >= 1 && data.dayNumber <= 30
+        && (!('spaceId' in data) || isValidSpaceKey(data.spaceId))
+        && data.dayNumber is int && data.dayNumber >= 1 && data.dayNumber <= 30
         && isOptString(data, 'topic', 120)
         && data.mode in ['voice_lesson', 'roleplay', 'revision', 'quiz']
-        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 300
-        && isOptNumber(data, 'practicedCount', 0, 500)
-        && isOptNumber(data, 'masteredCount', 0, 500)
+        && data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 300
+        && isOptInt(data, 'practicedCount', 0, 500)
+        && isOptInt(data, 'masteredCount', 0, 500)
         && isOptList(data, 'weakPhrases', 15)
         && isOptString(data, 'teacherFeedback', 400)
         && data.createdAt is number && data.createdAt >= 0 && data.createdAt <= 9999999999999;
@@ -211,12 +389,14 @@ service cloud.firestore {
     function isValidChatTurn(data) {
       return data.keys().hasAll(['ownerId', 'dayNumber', 'role', 'banglaText', 'createdAt'])
         && data.keys().hasOnly([
-          'ownerId', 'dayNumber', 'role', 'banglaText',
+          'ownerId', 'spaceId', 'dayNumber', 'role', 'banglaText',
           'arabicHarakat', 'arabicPlain', 'banglaPronunciation',
-          'banglaMeaning', 'dialectNote', 'engineMode', 'createdAt'
+          'banglaMeaning', 'dialectNote', 'engineMode',
+          'turnStatus', 'heardRatio', 'wordBreakdown', 'createdAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
-        && data.dayNumber is number && data.dayNumber >= 1 && data.dayNumber <= 30
+        && (!('spaceId' in data) || isValidSpaceKey(data.spaceId))
+        && data.dayNumber is int && data.dayNumber >= 1 && data.dayNumber <= 30
         && data.role in ['user', 'assistant']
         && data.banglaText is string && data.banglaText.size() >= 1 && data.banglaText.size() <= 1500
         && isOptString(data, 'arabicHarakat', 400)
@@ -225,6 +405,9 @@ service cloud.firestore {
         && isOptString(data, 'banglaMeaning', 400)
         && isOptString(data, 'dialectNote', 500)
         && (!('engineMode' in data) || data.engineMode in ['gemini', 'builtin', 'user'])
+        && (!('turnStatus' in data) || data.turnStatus in ['pending', 'delivered', 'interrupted', 'failed'])
+        && isOptNumber(data, 'heardRatio', 0, 1)
+        && (!('wordBreakdown' in data) || isValidWordBreakdown(data.wordBreakdown))
         && data.createdAt is number && data.createdAt >= 0 && data.createdAt <= 9999999999999;
     }
 
@@ -233,10 +416,12 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isOwner(uid)
         && request.resource.data.ownerId == uid
-        && isValidLearnerProfile(request.resource.data);
+        && isValidLearnerProfile(request.resource.data)
+        && (!('spaces' in request.resource.data) || isValidSpacesMap(request.resource.data.spaces));
       allow update: if isOwner(uid)
         && isValidLearnerProfile(request.resource.data)
-        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidSpacesUpdate(request.resource.data, resource.data);
     }
 
     match /phraseProgress/{progressId} {
@@ -248,7 +433,9 @@ service cloud.firestore {
       allow update: if isAuthenticated()
         && resource.data.ownerId == request.auth.uid
         && isValidPhraseProgress(request.resource.data)
-        && areImmutableFieldsUnchanged(['ownerId', 'phraseId', 'dayNumber']);
+        && areImmutableFieldsUnchanged(['ownerId', 'phraseId', 'dayNumber'])
+        && (!('spaceId' in resource.data)
+          || ('spaceId' in request.resource.data && request.resource.data.spaceId == resource.data.spaceId));
       allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
     }
 
@@ -257,7 +444,9 @@ service cloud.firestore {
       allow create: if isAuthenticated()
         && request.resource.data.ownerId == request.auth.uid
         && isValidPracticeSession(request.resource.data);
-      allow update: if false;
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().size() == 0;
       allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
     }
 
@@ -266,8 +455,21 @@ service cloud.firestore {
       allow create: if isAuthenticated()
         && request.resource.data.ownerId == request.auth.uid
         && isValidChatTurn(request.resource.data);
-      allow update: if false;
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidChatTurn(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'dayNumber', 'role', 'spaceId'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['turnStatus', 'heardRatio']);
       allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /userRoles/{uid} {
+      allow get: if isOwner(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    match /usageQuota/{document=**} {
+      allow read, write: if false;
     }
 
     match /{document=**} {

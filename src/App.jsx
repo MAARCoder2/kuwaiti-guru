@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { Mic, CalendarDays, RotateCcw, BarChart3, Flame } from 'lucide-react';
 import { auth, signOutUser, normalizeLocalhostUrl } from './lib/firebase';
@@ -8,6 +8,9 @@ import {
   subscribePhraseProgress,
   subscribeRecentSessions,
 } from './lib/store';
+import { fetchServerQuota } from './lib/apiClient';
+import { createCascadeVoiceAdapter } from './lib/voiceAdapter';
+import { DEFAULT_SPACE_ID } from './languagePacks/registry';
 import WelcomeScreen from './components/WelcomeScreen';
 import OnboardingWizard from './components/OnboardingWizard';
 import VoiceTeacherView from './components/VoiceTeacherView';
@@ -17,6 +20,7 @@ import ProgressView from './components/ProgressView';
 import SettingsModal from './components/SettingsModal';
 
 const GEMINI_KEY_STORAGE = 'kuwaiti_guru_gemini_key_v1';
+const LATENCY_HUD_STORAGE = 'kuwaiti_guru_show_latency_hud_v1';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -32,6 +36,9 @@ export default function App() {
   const [activeDay, setActiveDay] = useState(1);
 
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsReason, setSettingsReason] = useState('manual'); // 'manual' | 'exhausted'
+  const [quota, setQuota] = useState(null); // { freeTurnsLimit, freeTurnsUsed, remaining, role }
+
   const [geminiKey, setGeminiKey] = useState(() => {
     try {
       return localStorage.getItem(GEMINI_KEY_STORAGE) || '';
@@ -39,6 +46,45 @@ export default function App() {
       return '';
     }
   });
+  const [showLatencyHud, setShowLatencyHud] = useState(() => {
+    try {
+      return localStorage.getItem(LATENCY_HUD_STORAGE) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const geminiKeyRef = useRef(geminiKey);
+  const userRef = useRef(user);
+  geminiKeyRef.current = geminiKey;
+  userRef.current = user;
+
+  const activeSpaceId = profile?.activeSpaceId || DEFAULT_SPACE_ID;
+
+  const openSettings = useCallback((reason = 'manual') => {
+    setSettingsReason(reason === 'exhausted' ? 'exhausted' : 'manual');
+    setShowSettings(true);
+  }, []);
+
+  const getAuthToken = useCallback(async () => {
+    const u = userRef.current;
+    if (!u || typeof u.getIdToken !== 'function') return '';
+    try {
+      return await u.getIdToken();
+    } catch {
+      return '';
+    }
+  }, []);
+
+  const voiceAdapter = useMemo(
+    () =>
+      createCascadeVoiceAdapter({
+        getAuthToken,
+        getGeminiKey: () => geminiKeyRef.current,
+        spaceId: activeSpaceId,
+      }),
+    [getAuthToken, activeSpaceId]
+  );
 
   useEffect(() => {
     normalizeLocalhostUrl();
@@ -55,20 +101,24 @@ export default function App() {
       unsubSessions = null;
 
       setUser(u);
+      userRef.current = u;
       setAuthReady(true);
 
       if (!u) {
         setProfile(null);
         setProgressMap({});
         setSessions([]);
+        setQuota(null);
         setEditingProfile(false);
         return;
       }
 
       setProfileLoading(true);
+      let loadedSpaceId = DEFAULT_SPACE_ID;
       try {
         const p = await getLearnerProfile(u.uid);
         setProfile(p);
+        loadedSpaceId = p?.activeSpaceId || DEFAULT_SPACE_ID;
         if (p?.currentDay) {
           setActiveDay(p.currentDay);
         }
@@ -78,12 +128,28 @@ export default function App() {
         setProfileLoading(false);
       }
 
-      unsubProgress = subscribePhraseProgress(u.uid, (map) => {
-        setProgressMap(map);
-      });
-      unsubSessions = subscribeRecentSessions(u.uid, (list) => {
-        setSessions(list);
-      });
+      // Fetch server-enforced 30 lifetime free voice turns quota (NO localStorage enforcement!)
+      u.getIdToken()
+        .then((tok) => fetchServerQuota(tok))
+        .then((q) => {
+          if (q) setQuota(q);
+        })
+        .catch(() => {});
+
+      unsubProgress = subscribePhraseProgress(
+        u.uid,
+        (map) => {
+          setProgressMap(map);
+        },
+        loadedSpaceId
+      );
+      unsubSessions = subscribeRecentSessions(
+        u.uid,
+        (list) => {
+          setSessions(list);
+        },
+        loadedSpaceId
+      );
     });
 
     return () => {
@@ -98,6 +164,14 @@ export default function App() {
     try {
       if (newKey) localStorage.setItem(GEMINI_KEY_STORAGE, newKey);
       else localStorage.removeItem(GEMINI_KEY_STORAGE);
+    } catch {}
+  };
+
+  const handleToggleLatencyHud = (next) => {
+    const val = Boolean(next);
+    setShowLatencyHud(val);
+    try {
+      localStorage.setItem(LATENCY_HUD_STORAGE, val ? '1' : '0');
     } catch {}
   };
 
@@ -126,7 +200,7 @@ export default function App() {
   if (!authReady || (user && profileLoading)) {
     return (
       <div className="min-h-screen bg-[#FBF9F4] flex flex-col items-center justify-center gap-3">
-        <div className="w-12 h-12 rounded-2xl bg-[#0D5C4B] flex items-center justify-center animate-pulse">
+        <div className="w-12 h-12 rounded-2xl bg-[#0D5B4B] flex items-center justify-center animate-pulse">
           <Mic className="w-6 h-6 text-white" />
         </div>
         <p className="text-sm font-semibold text-[#4F635E]">কুয়েতি গুরু লোড হচ্ছে...</p>
@@ -161,14 +235,14 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#FBF9F4] flex flex-col">
       {/* Top App Bar */}
-      <header className="sticky top-0 z-30 bg-[#FBF9F4]/92 backdrop-blur-md border-b border-[#E8E2D5]">
+      <header className="sticky top-0 z-30 bg-[#FBF9F4]/92 backdrop-blur-md border-b border-[#E6E0D3]">
         <div className="max-w-4xl mx-auto px-4 h-15 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#0D5C4B] flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl bg-[#0D5B4B] flex items-center justify-center">
               <Mic className="w-4 h-4 text-white" />
             </div>
             <div>
-              <h1 className="text-base font-bold text-[#0D5C4B] leading-tight">কুয়েতি গুরু</h1>
+              <h1 className="text-base font-bold text-[#0D5B4B] leading-tight">কুয়েতি গুরু</h1>
               <p className="text-[11px] text-[#4F635E] leading-tight">স্বাগতম, {profile.displayName}</p>
             </div>
           </div>
@@ -184,7 +258,7 @@ export default function App() {
                     key={t.id}
                     onClick={() => setActiveTab(t.id)}
                     className={`relative px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
-                      active ? 'bg-white text-[#0D5C4B] shadow-sm' : 'text-[#4F635E] hover:text-[#1A2624]'
+                      active ? 'bg-white text-[#0D5B4B] shadow-sm' : 'text-[#4F635E] hover:text-[#1A2624]'
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5" />
@@ -199,8 +273,8 @@ export default function App() {
               })}
             </nav>
 
-            <div className="px-2.5 py-1 rounded-full bg-[#FDF3DC] border border-[#F0D9A3] text-[#9A6814] text-xs font-bold flex items-center gap-1">
-              <Flame className="w-3.5 h-3.5" />
+            <div className="px-2.5 py-1 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-xs font-bold flex items-center gap-1">
+              <Flame className="w-3.5 h-3.5 text-[#C58B2A]" />
               {profile.streakDays || 0}
             </div>
           </div>
@@ -218,7 +292,12 @@ export default function App() {
             onChangeDay={setActiveDay}
             onProfileUpdate={setProfile}
             geminiKey={geminiKey}
-            onOpenSettings={() => setShowSettings(true)}
+            quota={quota}
+            onQuotaUpdate={setQuota}
+            voiceAdapter={voiceAdapter}
+            spaceId={activeSpaceId}
+            showLatencyHud={showLatencyHud}
+            onOpenSettings={openSettings}
           />
         )}
         {activeTab === 'plan' && (
@@ -235,6 +314,8 @@ export default function App() {
           <RevisionView
             user={user}
             progressMap={progressMap}
+            voiceAdapter={voiceAdapter}
+            spaceId={activeSpaceId}
             onOpenDay={(d) => {
               setActiveDay(d);
               setActiveTab('teacher');
@@ -249,7 +330,7 @@ export default function App() {
             sessions={sessions}
             geminiKey={geminiKey}
             onEditProfile={() => setEditingProfile(true)}
-            onOpenSettings={() => setShowSettings(true)}
+            onOpenSettings={() => openSettings('manual')}
             onSignOut={signOutUser}
           />
         )}
@@ -266,7 +347,7 @@ export default function App() {
                 key={t.id}
                 onClick={() => setActiveTab(t.id)}
                 className={`relative py-2 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-                  active ? 'text-[#0D5C4B] bg-[#0D5C4B]/8' : 'text-[#5D6E6A]'
+                  active ? 'text-[#0D5B4B] bg-[#E3F5EE]' : 'text-[#4F635E]'
                 }`}
               >
                 <Icon className="w-5 h-5" />
@@ -285,6 +366,10 @@ export default function App() {
       {showSettings && (
         <SettingsModal
           geminiKey={geminiKey}
+          quota={quota}
+          reason={settingsReason}
+          showLatencyHud={showLatencyHud}
+          onToggleLatencyHud={handleToggleLatencyHud}
           onSave={handleSaveGeminiKey}
           onClose={() => setShowSettings(false)}
         />

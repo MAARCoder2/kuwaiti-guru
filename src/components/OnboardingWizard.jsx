@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { ArrowRight, ArrowLeft, Check, Sparkles, Clock, BookOpen, MessageSquare, User } from 'lucide-react';
+import { ArrowRight, ArrowLeft, Check, Sparkles, Clock, BookOpen, MessageSquare, User, Globe } from 'lucide-react';
+import {
+  DEFAULT_NATIVE_LANG,
+  DEFAULT_TARGET_LANG,
+  DEFAULT_SPACE_ID,
+  listNativeLangs,
+  listAvailableTargetLangs,
+  makeSpaceId,
+} from '../languagePacks/registry';
 
 const SCENARIO_OPTIONS = [
   { id: 'market', label: 'বাজার ও কাঁচাবাজার' },
@@ -66,6 +74,8 @@ const CHALLENGES = [
 export default function OnboardingWizard({ user, initialProfile, onComplete, saving, isEditing = false, onCancel }) {
   const [step, setStep] = useState(0);
   const [form, setForm] = useState({
+    nativeLang: initialProfile?.nativeLang || DEFAULT_NATIVE_LANG,
+    targetLang: initialProfile?.targetLang || DEFAULT_TARGET_LANG,
     displayName: initialProfile?.displayName || user?.displayName?.split(' ')[0] || '',
     daysUntilTravel: initialProfile?.daysUntilTravel ?? 30,
     dailyMinutes: initialProfile?.dailyMinutes ?? 20,
@@ -81,6 +91,9 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
     mainChallenge: initialProfile?.mainChallenge || 'pronunciation',
     workContext: initialProfile?.workContext || '',
   });
+
+  const nativeLangs = listNativeLangs();
+  const targetLangs = listAvailableTargetLangs(form.nativeLang);
 
   const toggleArrayItem = (field, id) => {
     setForm((prev) => {
@@ -105,18 +118,47 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
       initialProfile?.teacherMemory ||
       `${form.displayName || 'বন্ধু'} প্রতিদিন ${form.dailyMinutes} মিনিট (${TIME_SLOTS.find((t) => t.id === form.preferredTimeSlot)?.label || ''}) পড়বে। লক্ষ্য: ${scenarioLabels}। মূল দুর্বলতা: ${challengeLabel}।`;
 
+    const activeSpaceId = makeSpaceId(form.nativeLang, form.targetLang) || DEFAULT_SPACE_ID;
+    const existingSpace = initialProfile?.spaces?.[activeSpaceId] || {};
+
+    const rawDays = Number(form.daysUntilTravel);
+    const safeDaysUntilTravel = Number.isFinite(rawDays) ? Math.max(0, Math.min(365, Math.round(rawDays))) : 30;
+    const safeCurrentDay = Math.max(
+      1,
+      Math.min(30, Math.round(Number(existingSpace.currentDay ?? initialProfile?.currentDay) || 1))
+    );
+
     onComplete({
       ...form,
-      displayName: form.displayName.trim() || 'বন্ধু',
-      daysUntilTravel: Math.max(0, Math.min(365, Number(form.daysUntilTravel) || 30)),
-      dailyMinutes: Number(form.dailyMinutes) || 20,
+      activeSpaceId,
+      displayName: (form.displayName.trim() || 'বন্ধু').slice(0, 80),
+      workContext: String(form.workContext || '').slice(0, 200),
+      daysUntilTravel: safeDaysUntilTravel,
+      dailyMinutes: Math.max(5, Math.min(180, Math.round(Number(form.dailyMinutes) || 20))),
       onboardingCompleted: true,
-      currentDay: initialProfile?.currentDay || 1,
+      currentDay: safeCurrentDay,
       totalPracticeMinutes: initialProfile?.totalPracticeMinutes || 0,
       streakDays: initialProfile?.streakDays || 0,
-      confidenceScore: initialProfile?.confidenceScore || 12,
+      confidenceScore: existingSpace.confidenceScore || initialProfile?.confidenceScore || 12,
       teacherMemory: teacherMemory.slice(0, 580),
-      createdAt: initialProfile?.createdAt || Date.now(),
+      teacherMemorySummary: (existingSpace.teacherMemorySummary || teacherMemory).slice(0, 240),
+      spaces: {
+        ...(initialProfile?.spaces || {}),
+        [activeSpaceId]: {
+          ...existingSpace,
+          currentDay: safeCurrentDay,
+          confidenceScore: existingSpace.confidenceScore || initialProfile?.confidenceScore || 12,
+          teacherMemorySummary: (existingSpace.teacherMemorySummary || teacherMemory).slice(0, 240),
+          recentCorrections: existingSpace.recentCorrections || [],
+          unresolvedQuestions: existingSpace.unresolvedQuestions || [],
+          updatedAt: Date.now(),
+        },
+      },
+      ...(initialProfile?.createdAt != null
+        ? { createdAt: initialProfile.createdAt }
+        : !isEditing
+        ? { createdAt: Date.now() }
+        : {}),
     });
   };
 
@@ -190,6 +232,56 @@ export default function OnboardingWizard({ user, initialProfile, onComplete, sav
             {/* Step 0 */}
             {step === 0 && (
               <div className="space-y-4">
+                {/* Language Pair Selector (Pluggable Multi-Language Foundation) */}
+                <div className="bg-[#FAF9F4] rounded-2xl p-3.5 border border-[#E6E0D3] space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#0D5B4B]">
+                    <Globe className="w-3.5 h-3.5" />
+                    আপনার শেখার ভাষা নির্বাচন করুন
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    {nativeLangs.map((nat) => (
+                      <div
+                        key={nat.id}
+                        className="px-3 py-2 rounded-xl bg-white border border-[#B5DFD2] text-xs font-semibold text-[#1A2624] flex items-center justify-between"
+                      >
+                        <span>মূল ভাষা: {nat.label}</span>
+                        <Check className="w-3.5 h-3.5 text-[#0D5B4B]" />
+                      </div>
+                    ))}
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    {targetLangs.map((pack) => {
+                      const active = form.targetLang === pack.targetLang && !pack.comingSoon;
+                      return (
+                        <button
+                          key={pack.spaceId}
+                          type="button"
+                          disabled={pack.comingSoon}
+                          onClick={() => {
+                            if (!pack.comingSoon) setForm({ ...form, targetLang: pack.targetLang });
+                          }}
+                          className={`px-3 py-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 ${
+                            pack.comingSoon
+                              ? 'bg-[#F4F0E5]/70 border-[#D8D1C2] text-[#4F635E] opacity-75 cursor-not-allowed'
+                              : active
+                              ? 'bg-[#0D5B4B] text-white border-[#0D5B4B] cursor-pointer'
+                              : 'bg-white border-[#D8D1C2] text-[#1A2624] cursor-pointer'
+                          }`}
+                        >
+                          <span className="text-xs font-bold">{pack.labelBn}</span>
+                          {pack.comingSoon ? (
+                            <span className="px-2 py-0.5 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-[10px] font-bold">
+                              শীঘ্রই আসছে
+                            </span>
+                          ) : (
+                            active && <Check className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">আপনার ডাকনাম</label>
                   <input

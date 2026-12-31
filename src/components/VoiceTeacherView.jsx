@@ -15,17 +15,14 @@ import {
   AlertCircle,
   BookOpen,
 } from 'lucide-react';
-import { getDayLesson } from '../data/curriculum';
+import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry';
 import {
-  speakText,
-  speakTutorTurn,
   stopSpeaking,
   unlockAudioPlayback,
-  pcmOrWavBase64ToUrl,
-  getCachedAudioUrl,
-  setCachedAudioUrl,
+  playAckChime,
+  playOrGenerateCachedSpeech,
+  cancelPendingSpeechRequests,
   revokeAllCachedAudioUrls,
-  playAudioUrl,
   hasBanglaVoice,
   checkMicPermission,
   requestMicPermission,
@@ -33,23 +30,27 @@ import {
   createAudioRecorder,
   releaseAllMicrophoneResources,
 } from '../lib/voice';
+import { reflectAndUpdateHarness } from '../lib/teacherEngine';
+import { FREE_TURNS_LIMIT } from '../lib/apiClient';
 import {
-  askTeacher,
-  generateTutorSpeech,
-  reflectAndUpdateHarness,
-  DEFAULT_TUTOR_VOICE,
-} from '../lib/teacherEngine';
-import {
+  generateClientId,
   loadRecentChatTurns,
   saveChatTurn,
+  updateChatTurnStatus,
   upsertPhraseProgress,
   saveLearnerProfile,
   saveLearnerHarness,
+  mergeStructuredMemory,
   logPracticeSession,
   computeUpdatedStreak,
   getTodayISO,
 } from '../lib/store';
 import { AgentModeOverlay } from './AgentModeOverlay';
+
+function toBnDigits(n) {
+  const map = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+  return String(n).replace(/\d/g, (d) => map[Number(d)] ?? d);
+}
 
 export default function VoiceTeacherView({
   user,
@@ -59,18 +60,25 @@ export default function VoiceTeacherView({
   onChangeDay,
   onProfileUpdate,
   geminiKey,
+  quota = null,
+  onQuotaUpdate,
+  voiceAdapter = null,
+  spaceId = DEFAULT_SPACE_ID,
+  showLatencyHud = false,
   onOpenSettings,
 }) {
-  const lesson = getDayLesson(activeDay);
+  const pack = getLanguagePack(spaceId || profile?.activeSpaceId || DEFAULT_SPACE_ID);
+  const lesson = pack.getDayLesson(activeDay);
   const [phraseIdx, setPhraseIdx] = useState(0);
   const [showLessonCard, setShowLessonCard] = useState(false);
   const [mode, setMode] = useState('voice_lesson'); // voice_lesson | roleplay | revision
   const [turns, setTurns] = useState([]);
   const [sending, setSending] = useState(false);
   const [language, setLanguage] = useState('bn'); // 'ar' | 'bn'
+  const [talkMode, setTalkMode] = useState('hold'); // 'hold' (default) | 'tap'
   const [autoSpeak, setAutoSpeak] = useState(true);
 
-  // Agent Mode Overlay & Pure Press-and-Hold Native Audio + Gemini Native TTS
+  // Agent Mode Overlay & Native Audio + Gemini Native TTS
   const [agentOpen, setAgentOpen] = useState(false);
   const [orbState, setOrbState] = useState('idle'); // 'idle' | 'listening' | 'thinking' | 'speaking'
   const [micStatus, setMicStatus] = useState('prompt'); // 'prompt' | 'granted' | 'denied' | 'unsupported'
@@ -86,9 +94,10 @@ export default function VoiceTeacherView({
   const [banglaTextForReplay, setBanglaTextForReplay] = useState('');
   const [voiceEngineMode, setVoiceEngineMode] = useState(''); // 'gemini' | 'local' | 'quota' | ''
   const [bnVoiceAvailable, setBnVoiceAvailable] = useState(true);
+  const [latencyMetrics, setLatencyMetrics] = useState(null);
 
   const [engineStatus, setEngineStatus] = useState(
-    geminiKey ? { mode: 'gemini', model: '', error: '' } : { mode: 'builtin', model: '', error: '' }
+    geminiKey ? { mode: 'gemini', model: '', error: '' } : { mode: 'server_trial', model: '', error: '' }
   );
   const [sessionSeconds, setSessionSeconds] = useState(0);
   const [practicedCount, setPracticedCount] = useState(0);
@@ -98,9 +107,12 @@ export default function VoiceTeacherView({
   const recTimerRef = useRef(null);
   const pressStartedAtRef = useRef(0);
   const holdingRef = useRef(false);
+  const tapRecordingRef = useRef(false);
   const finishingRef = useRef(false);
   const agentCancelledRef = useRef(false);
   const playRequestSeqRef = useRef(0);
+  const activeAssistantTurnIdRef = useRef('');
+  const assistantSavePromisesRef = useRef({});
   const turnsSinceReflectRef = useRef(0);
   const reflectingRef = useRef(false);
   const turnsRef = useRef([]);
@@ -112,6 +124,11 @@ export default function VoiceTeacherView({
 
   const currentPhrase = lesson.phrases[phraseIdx] || lesson.phrases[0];
   const phraseStatus = progressMap[currentPhrase?.id]?.status || 'new';
+  const effectiveSpaceId = pack.spaceId;
+  const quotaLimit = Number(quota?.freeTurnsLimit) || FREE_TURNS_LIMIT;
+  const quotaUsed = Math.min(quotaLimit, Math.max(0, Number(quota?.freeTurnsUsed) || 0));
+  const quotaRemaining = quota ? Math.max(0, Number(quota.remaining ?? quotaLimit - quotaUsed)) : quotaLimit;
+  const isQuotaExhausted = !geminiKey && Boolean(quota && quotaRemaining <= 0);
 
   useEffect(() => {
     setEngineStatus((prev) =>
@@ -119,20 +136,20 @@ export default function VoiceTeacherView({
         ? prev.mode === 'gemini'
           ? prev
           : { mode: 'gemini', model: prev.model || '', error: '' }
-        : { mode: 'builtin', model: '', error: '' }
+        : { mode: 'server_trial', model: '', error: '' }
     );
-    if (geminiKey && agentErrorType === 'missing_key') {
+    if (geminiKey && (agentErrorType === 'missing_key' || agentErrorType === 'quota_exhausted')) {
       setAgentError('');
       setAgentErrorType('');
     }
   }, [geminiKey, agentErrorType]);
 
-  // Load persistent conversation history
+  // Load persistent conversation history (scoped per language space, defaulting to bn__ar-kw)
   useEffect(() => {
     setPhraseIdx(0);
     setSessionSavedMsg('');
     if (!user?.uid) return;
-    loadRecentChatTurns(user.uid, activeDay)
+    loadRecentChatTurns(user.uid, activeDay, effectiveSpaceId)
       .then((loaded) => {
         if (loaded.length > 0) {
           setTurns(loaded);
@@ -142,7 +159,7 @@ export default function VoiceTeacherView({
             {
               id: 'welcome_' + activeDay,
               role: 'assistant',
-              banglaText: `আসসালামু আলাইকুম ${name}! আমি তোমার উস্তাদ কুয়েতি। নিচের এজেন্ট বাটনে ট্যাপ করে আইকনটি চেপে ধরে যেকোনো প্রশ্ন বা কুয়েতি বাক্য বলো — আমি একই উষ্ণ কণ্ঠে বুঝিয়ে দেব!`,
+              banglaText: `আসসালামু আলাইকুম ${name}! আমি তোমার উস্তাদ কুয়েতি। নিচের এজেন্ট বাটনে ট্যাপ করে যেকোনো প্রশ্ন বা কুয়েতি বাক্য বলো — আমি একই উষ্ণ কণ্ঠে বুঝিয়ে দেব!`,
               arabicHarakat: lesson.phrases[0].arabicHarakat,
               arabicPlain: lesson.phrases[0].arabicPlain,
               banglaPronunciation: lesson.phrases[0].banglaPronunciation,
@@ -154,7 +171,7 @@ export default function VoiceTeacherView({
         }
       })
       .catch(() => {});
-  }, [activeDay, user?.uid]);
+  }, [activeDay, user?.uid, effectiveSpaceId]);
 
   useEffect(() => {
     const id = setInterval(() => setSessionSeconds((s) => s + 1), 1000);
@@ -238,98 +255,37 @@ export default function VoiceTeacherView({
     return 0.84;
   };
 
-  // Cached Single-Voice Gemini Native TTS Helper (0 extra API calls on replay / slow replay!)
-  const playOrGenerateCachedSpeech = async ({
-    cacheKey,
-    text,
-    arabicOnly = false,
-    playbackRate = 1.0,
-    fallbackLang = 'ar-KW',
-    fallbackText = '',
-    onStart,
-    onEnd,
-  }) => {
-    const reqId = (playRequestSeqRef.current += 1);
-    const existingUrl = getCachedAudioUrl(cacheKey);
-    if (existingUrl) {
-      setVoiceEngineMode('gemini');
-      const ok = playAudioUrl(existingUrl, {
-        playbackRate,
-        onStart,
-        onEnd,
-        onError: () => {
-          setVoiceEngineMode('local');
-          speakText(fallbackText || text, {
-            lang: fallbackLang,
-            rate: playbackRate < 0.9 ? 0.58 : 0.84,
-            onEnd,
-          });
-        },
-      });
-      if (ok) return;
-    }
-
-    if (geminiKey) {
-      const ttsRes = await generateTutorSpeech({
-        text,
-        apiKey: geminiKey,
-        voiceName: DEFAULT_TUTOR_VOICE,
-        arabicOnly,
-      });
-
-      if (playRequestSeqRef.current !== reqId) {
-        if (onEnd) onEnd();
-        return;
-      }
-
-      if (ttsRes.ok && ttsRes.base64) {
-        try {
-          const wavUrl = pcmOrWavBase64ToUrl(ttsRes.base64, ttsRes.mimeType);
-          setCachedAudioUrl(cacheKey, wavUrl);
-          setVoiceEngineMode('gemini');
-          playAudioUrl(wavUrl, {
-            playbackRate,
-            onStart,
-            onEnd,
-            onError: () => {
-              setVoiceEngineMode('local');
-              speakText(fallbackText || text, {
-                lang: fallbackLang,
-                rate: playbackRate < 0.9 ? 0.58 : 0.84,
-                onEnd,
-              });
-            },
-          });
-          return;
-        } catch {}
-      } else {
-        setVoiceEngineMode(ttsRes.status === 429 ? 'quota' : 'local');
-      }
+  const safeUpdateTurnStatus = (turnId, patch) => {
+    if (!user?.uid || !turnId || turnId.startsWith('welcome_')) return;
+    const pending = assistantSavePromisesRef.current[turnId];
+    const run = () => {
+      delete assistantSavePromisesRef.current[turnId];
+      return updateChatTurnStatus(user.uid, turnId, patch).catch(() => {});
+    };
+    if (pending && typeof pending.finally === 'function') {
+      pending.finally(run);
     } else {
-      setVoiceEngineMode('local');
+      run();
     }
+  };
 
-    if (playRequestSeqRef.current !== reqId) {
-      if (onEnd) onEnd();
-      return;
+  // Barge-in helper: marks interrupted assistant turn with heardRatio (0..1) so LLM knows what student actually heard
+  const stopAndRecordBargeIn = () => {
+    cancelPendingSpeechRequests();
+    playRequestSeqRef.current += 1;
+    const progress = voiceAdapter ? voiceAdapter.stop() : stopSpeaking();
+    const activeTurnId = activeAssistantTurnIdRef.current;
+    if (progress?.wasPlaying && activeTurnId && !activeTurnId.startsWith('welcome_')) {
+      const heardRatio = Math.max(0, Math.min(1, Number(progress.ratio) || 0));
+      activeAssistantTurnIdRef.current = '';
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === activeTurnId ? { ...t, turnStatus: 'interrupted', heardRatio } : t
+        )
+      );
+      safeUpdateTurnStatus(activeTurnId, { turnStatus: 'interrupted', heardRatio });
     }
-
-    // Graceful automatic fallback to local TTS (with Arabic stripped from Bangla chunks!)
-    if (fallbackLang === 'tutor') {
-      speakTutorTurn({
-        banglaText: fallbackText || text,
-        arabicPlain: '',
-        onStart,
-        onEnd,
-      });
-    } else {
-      if (onStart) onStart();
-      speakText(fallbackText || text, {
-        lang: fallbackLang,
-        rate: playbackRate < 0.9 ? 0.58 : 0.84,
-        onEnd,
-      });
-    }
+    return progress;
   };
 
   // Zero-token cached Arabic replay: 1.0x normal / 0.72x slow with pitch preservation!
@@ -340,10 +296,13 @@ export default function VoiceTeacherView({
     playOrGenerateCachedSpeech({
       cacheKey: `ar:${clean}`,
       text: clean,
-      arabicOnly: true,
       playbackRate: slow ? 0.72 : 1.0,
-      fallbackLang: 'ar-KW',
+      fallbackLang: pack.voiceConfig?.fallbackTargetLang || 'ar-KW',
       fallbackText: clean,
+      ttsFn: voiceAdapter && geminiKey
+        ? () => voiceAdapter.synthesize({ text: clean, arabicOnly: true })
+        : null,
+      onModeChange: setVoiceEngineMode,
     });
   };
 
@@ -354,14 +313,17 @@ export default function VoiceTeacherView({
     playOrGenerateCachedSpeech({
       cacheKey: `bn:${clean.slice(0, 180)}`,
       text: clean.slice(0, 500),
-      arabicOnly: false,
       playbackRate: 1.0,
-      fallbackLang: 'bn-BD',
+      fallbackLang: pack.voiceConfig?.fallbackNativeLang || 'bn-BD',
       fallbackText: clean,
+      ttsFn: voiceAdapter && geminiKey
+        ? () => voiceAdapter.synthesize({ text: clean.slice(0, 500), arabicOnly: false })
+        : null,
+      onModeChange: setVoiceEngineMode,
     });
   };
 
-  // Loop 2: Mini Harness² silent non-blocking background reflection
+  // Loop 2: Mini Harness² silent non-blocking background reflection (uses ultra-fast gemini-3.5-flash-lite)
   const triggerHarnessReflection = async (minTurns = 3) => {
     if (reflectingRef.current || !geminiKey || !user?.uid) return;
     if (turnsSinceReflectRef.current < minTurns) return;
@@ -369,15 +331,28 @@ export default function VoiceTeacherView({
     const countSnapshot = turnsSinceReflectRef.current;
     try {
       const updated = await reflectAndUpdateHarness({
-        recentTurns: turnsRef.current.slice(-14),
-        previousHarness: profileRef.current?.learnerHarness || null,
+        recentTurns: turnsRef.current.slice(-10),
+        previousHarness:
+          profileRef.current?.spaces?.[effectiveSpaceId]?.learnerHarness ||
+          profileRef.current?.learnerHarness ||
+          null,
         profile: profileRef.current,
         geminiKey,
       });
       if (updated) {
-        await saveLearnerHarness(user.uid, updated);
+        await saveLearnerHarness(user.uid, updated, effectiveSpaceId);
         turnsSinceReflectRef.current = Math.max(0, turnsSinceReflectRef.current - countSnapshot);
-        onProfileUpdate?.({ ...profileRef.current, learnerHarness: updated });
+        onProfileUpdate?.({
+          ...profileRef.current,
+          learnerHarness: updated,
+          spaces: {
+            ...(profileRef.current?.spaces || {}),
+            [effectiveSpaceId]: {
+              ...(profileRef.current?.spaces?.[effectiveSpaceId] || {}),
+              learnerHarness: updated,
+            },
+          },
+        });
       }
     } catch {
       // Silent background reflection — never disturb the user's active session
@@ -407,13 +382,14 @@ export default function VoiceTeacherView({
     }
   };
 
-  // Native Audio -> Gemini Multimodal -> Synced Chat + Single-Voice Gemini Native TTS (Charon)
-  const sendAudioTurnToTutor = async ({ base64, mimeType }) => {
+  // Native Audio -> Gemini Multimodal (via VoiceAdapter) -> Parallel Subtitle + Immediate TTS + Background DB Writes
+  const sendAudioTurnToTutor = async ({ base64, mimeType, encodeMs = 0 }) => {
     if (!base64 || !user?.uid) {
       setOrbState('idle');
       return;
     }
 
+    const turnStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     setSending(true);
     setPracticedCount((c) => c + 1);
     setAgentNotice('');
@@ -422,51 +398,76 @@ export default function VoiceTeacherView({
     setLiveTranscript('');
     setOrbState('thinking');
 
-    const tempUserTurnId = 'u_audio_' + Date.now();
-    const historyForModel = turnsRef.current.slice(-8).map((t) => ({
+    const userTurnId = generateClientId('u');
+    const assistantTurnId = generateClientId('a');
+    // Context engineering budget: last 4 clean turns only (with interrupted annotations!)
+    const historyForModel = turnsRef.current.slice(-4).map((t) => ({
       role: t.role,
       banglaText: t.banglaText,
       arabicHarakat: t.arabicHarakat || '',
+      turnStatus: t.turnStatus || 'delivered',
+      heardRatio: t.heardRatio,
     }));
 
     setTurns((prev) => [
       ...prev,
       {
-        id: tempUserTurnId,
+        id: userTurnId,
+        spaceId: effectiveSpaceId,
         role: 'user',
         dayNumber: activeDay,
         banglaText: '🎤 ভয়েস পাঠানো হয়েছে...',
         engineMode: 'user',
+        turnStatus: 'pending',
         createdAt: Date.now(),
       },
     ]);
 
     try {
-      const data = await askTeacher({
-        audioBase64: base64,
-        audioMimeType: mimeType,
-        languageFocus: language,
-        profile: profileRef.current,
-        progressMap,
-        dayNumber: activeDay,
-        phraseId: currentPhrase.id,
-        mode,
-        recentTurns: historyForModel,
-        geminiKey,
-      });
+      const data = voiceAdapter
+        ? await voiceAdapter.sendTurn({
+            turnId: assistantTurnId,
+            audioBase64: base64,
+            audioMimeType: mimeType,
+            languageFocus: language,
+            profile: profileRef.current,
+            progressMap,
+            dayNumber: activeDay,
+            phraseId: currentPhrase.id,
+            mode,
+            recentTurns: historyForModel,
+          })
+        : { ok: false, mode: 'builtin', geminiError: 'VoiceAdapter অনুপস্থিত।' };
+
+      const llmMs = Number(data.llmMs) || Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - turnStartMs);
+
+      // Handle server-enforced 30 lifetime free voice turns exhausted
+      if (data.quotaExhausted) {
+        if (data.quota) onQuotaUpdate?.(data.quota);
+        setTurns((prev) => prev.filter((t) => t.id !== userTurnId));
+        setAgentError('দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে।');
+        setAgentErrorType('quota_exhausted');
+        setOrbState('idle');
+        onOpenSettings?.('exhausted');
+        return;
+      }
+
+      if (data.quota) {
+        onQuotaUpdate?.(data.quota);
+      }
 
       const resolvedTranscript = (data.userTranscript || '').trim() || '🎤 ভয়েস বার্তা';
-
       const finalizedUserTurn = {
-        id: tempUserTurnId,
+        id: userTurnId,
+        spaceId: effectiveSpaceId,
         role: 'user',
         dayNumber: activeDay,
         banglaText: resolvedTranscript,
         engineMode: 'user',
+        turnStatus: 'delivered',
         createdAt: Date.now(),
       };
-      setTurns((prev) => prev.map((t) => (t.id === tempUserTurnId ? finalizedUserTurn : t)));
-      saveChatTurn(user.uid, finalizedUserTurn).catch(() => {});
+      setTurns((prev) => prev.map((t) => (t.id === userTurnId ? finalizedUserTurn : t)));
 
       if (data.mode === 'gemini') {
         setEngineStatus({ mode: 'gemini', model: data.model || '', error: '' });
@@ -479,7 +480,8 @@ export default function VoiceTeacherView({
       }
 
       const assistantTurn = {
-        id: 'a_' + Date.now(),
+        id: assistantTurnId,
+        spaceId: effectiveSpaceId,
         role: 'assistant',
         dayNumber: activeDay,
         banglaText: data.banglaReply || 'চলো আবার চেষ্টা করি!',
@@ -492,54 +494,12 @@ export default function VoiceTeacherView({
         dialectNote: data.dialectNote || '',
         followUpSuggestions: Array.isArray(data.followUpSuggestions) ? data.followUpSuggestions : [],
         engineMode: data.mode || 'builtin',
+        turnStatus: 'pending',
         createdAt: Date.now(),
       };
 
+      // 1. Render subtitle card IMMEDIATELY (zero DB blocking!)
       setTurns((prev) => [...prev, assistantTurn]);
-
-      const persistText =
-        assistantTurn.wordBreakdown.length > 0
-          ? `${assistantTurn.banglaText}\n\nশব্দার্থ: ${assistantTurn.wordBreakdown
-              .map((w) => `${w.ar} (${w.bn}) = ${w.meaning}`)
-              .join(' | ')}`.slice(0, 1440)
-          : assistantTurn.banglaText;
-
-      saveChatTurn(user.uid, {
-        ...assistantTurn,
-        banglaText: persistText,
-      }).catch(() => {});
-
-      if (data.phraseEvaluation?.status) {
-        await upsertPhraseProgress(user.uid, {
-          phraseId: currentPhrase.id,
-          dayNumber: activeDay,
-          status: data.phraseEvaluation.status,
-          score: data.phraseEvaluation.score,
-          mistakeNote: data.phraseEvaluation.mistakeNote || '',
-          existing: progressMap[currentPhrase.id],
-        });
-      }
-
-      if (data.teacherMemoryNote) {
-        const updatedProfile = await saveLearnerProfile(user.uid, {
-          teacherMemory: String(data.teacherMemoryNote).slice(0, 580),
-        });
-        onProfileUpdate?.({ ...profileRef.current, ...updatedProfile });
-      }
-
-      if (data.mode === 'gemini') {
-        turnsSinceReflectRef.current += 1;
-        if (turnsSinceReflectRef.current >= 6) {
-          triggerHarnessReflection(6);
-        }
-      }
-
-      if (agentCancelledRef.current) {
-        setOrbState('idle');
-        return;
-      }
-
-      // Immediately show live subtitle card so the learner can read while TTS audio loads (~1s)
       setLiveTranscript(data.userTranscript ? data.userTranscript : '');
       setArabicSubtitle(assistantTurn.arabicHarakat || '');
       setArabicPlainSubtitle(assistantTurn.arabicPlain || assistantTurn.arabicHarakat || '');
@@ -554,71 +514,127 @@ export default function VoiceTeacherView({
       setBanglaSubtitle(bnSub);
       setBnVoiceAvailable(hasBanglaVoice());
 
-      if (!autoSpeak) {
+      // 2. Fire Firestore writes IN PARALLEL in the background — DO NOT await before TTS!
+      const bgWrites = [];
+      bgWrites.push(saveChatTurn(user.uid, finalizedUserTurn).catch(() => {}));
+      const assistantSavePromise = saveChatTurn(user.uid, assistantTurn).catch(() => {});
+      assistantSavePromisesRef.current[assistantTurnId] = assistantSavePromise;
+      bgWrites.push(assistantSavePromise);
+
+      if (data.phraseEvaluation?.status) {
+        bgWrites.push(
+          upsertPhraseProgress(user.uid, {
+            spaceId: effectiveSpaceId,
+            phraseId: currentPhrase.id,
+            dayNumber: activeDay,
+            status: data.phraseEvaluation.status,
+            score: data.phraseEvaluation.score,
+            mistakeNote: data.phraseEvaluation.mistakeNote || '',
+            existing: progressMap[currentPhrase.id],
+            turnId: assistantTurnId,
+          }).catch(() => {})
+        );
+      }
+
+      if (data.teacherMemoryNote || data.recentCorrection || data.unresolvedQuestion) {
+        const mem = mergeStructuredMemory(profileRef.current, {
+          spaceId: effectiveSpaceId,
+          teacherMemoryNote: data.teacherMemoryNote,
+          recentCorrection: data.recentCorrection,
+          unresolvedQuestion: data.unresolvedQuestion,
+        });
+        const profilePatch = {
+          teacherMemory: mem.teacherMemorySummary.slice(0, 580),
+          teacherMemorySummary: mem.teacherMemorySummary,
+          recentCorrections: mem.recentCorrections,
+          unresolvedQuestions: mem.unresolvedQuestions,
+          spaces: {
+            ...(profileRef.current?.spaces || {}),
+            [effectiveSpaceId]: mem.spacePatch,
+          },
+        };
+        bgWrites.push(
+          saveLearnerProfile(user.uid, profilePatch)
+            .then((updated) => onProfileUpdate?.({ ...profileRef.current, ...updated }))
+            .catch(() => {})
+        );
+      }
+      Promise.allSettled(bgWrites);
+
+      if (data.mode === 'gemini') {
+        turnsSinceReflectRef.current += 1;
+        if (turnsSinceReflectRef.current >= 6) {
+          triggerHarnessReflection(6);
+        }
+      }
+
+      if (agentCancelledRef.current) {
         setOrbState('idle');
         return;
       }
 
-      const fullSpoken = (assistantTurn.spokenScript || assistantTurn.banglaText).trim();
-      setOrbState('speaking');
-
-      if (geminiKey && data.mode === 'gemini' && fullSpoken) {
-        const ttsRes = await generateTutorSpeech({
-          text: fullSpoken,
-          apiKey: geminiKey,
-          voiceName: DEFAULT_TUTOR_VOICE,
-          arabicOnly: false,
-        });
-
-        if (agentCancelledRef.current) {
-          setOrbState('idle');
-          return;
-        }
-
-        if (ttsRes.ok && ttsRes.base64) {
-          try {
-            const wavUrl = pcmOrWavBase64ToUrl(ttsRes.base64, ttsRes.mimeType);
-            setCachedAudioUrl(`turn:${assistantTurn.id}`, wavUrl);
-            setCachedAudioUrl(`bn:${fullSpoken.slice(0, 180)}`, wavUrl);
-            setVoiceEngineMode('gemini');
-            playAudioUrl(wavUrl, {
-              playbackRate: 1.0,
-              onEnd: () => setOrbState('idle'),
-              onError: () => {
-                setVoiceEngineMode('local');
-                speakTutorTurn({
-                  banglaText: assistantTurn.banglaText,
-                  arabicPlain: assistantTurn.arabicPlain,
-                  arabicRate: getArabicRate(false),
-                  onEnd: () => setOrbState('idle'),
-                });
-              },
-            });
-            return;
-          } catch {}
-        } else {
-          setVoiceEngineMode(ttsRes.status === 429 ? 'quota' : 'local');
-        }
-      } else {
-        setVoiceEngineMode('local');
+      if (!autoSpeak) {
+        setLatencyMetrics({ encodeMs, llmMs, ttsMs: 0, totalMs: encodeMs + llmMs });
+        setOrbState('idle');
+        safeUpdateTurnStatus(assistantTurnId, { turnStatus: 'delivered' });
+        return;
       }
 
-      // Automatic local fallback (Arabic stripped from Bangla chunks so zero awkward gaps)
-      speakTutorTurn({
-        banglaText: assistantTurn.banglaText,
-        arabicPlain: assistantTurn.arabicPlain,
-        arabicRate: getArabicRate(false),
-        onEnd: () => setOrbState('idle'),
+      // 3. Kick off TTS IMMEDIATELY in parallel with background DB writes!
+      const fullSpoken = (assistantTurn.spokenScript || assistantTurn.banglaText).trim();
+      activeAssistantTurnIdRef.current = assistantTurnId;
+      setOrbState('speaking');
+
+      const markDelivered = () => {
+        if (activeAssistantTurnIdRef.current === assistantTurnId) {
+          activeAssistantTurnIdRef.current = '';
+          setTurns((prev) =>
+            prev.map((t) =>
+              t.id === assistantTurnId && t.turnStatus === 'pending'
+                ? { ...t, turnStatus: 'delivered', heardRatio: 1 }
+                : t
+            )
+          );
+          safeUpdateTurnStatus(assistantTurnId, { turnStatus: 'delivered', heardRatio: 1 });
+        }
+        setOrbState('idle');
+      };
+
+      const canSynthesize =
+        data.mode === 'gemini' && Boolean(fullSpoken) && (Boolean(geminiKey) || Boolean(data.turnId));
+
+      await playOrGenerateCachedSpeech({
+        cacheKey: `bn:${fullSpoken.slice(0, 180)}`,
+        text: fullSpoken,
+        playbackRate: 1.0,
+        fallbackLang: 'tutor',
+        fallbackText: assistantTurn.banglaText,
+        ttsFn: canSynthesize
+          ? () =>
+              voiceAdapter.synthesize({
+                text: fullSpoken,
+                turnId: data.turnId || assistantTurnId,
+                arabicOnly: false,
+              })
+          : null,
+        onModeChange: setVoiceEngineMode,
+        onMetrics: ({ ttsMs }) => {
+          const totalMs = encodeMs + llmMs + (ttsMs || 0);
+          setLatencyMetrics({ encodeMs, llmMs, ttsMs: ttsMs || 0, totalMs });
+        },
+        onEnd: markDelivered,
       });
     } catch {
       const errMsg = 'দুঃখিত, এই মুহূর্তে উত্তর আনতে পারিনি। আবার চেষ্টা করো।';
       setTurns((prev) => [
-        ...prev.map((t) => (t.id === tempUserTurnId ? { ...t, banglaText: '🎤 ভয়েস বার্তা' } : t)),
+        ...prev.map((t) => (t.id === userTurnId ? { ...t, banglaText: '🎤 ভয়েস বার্তা', turnStatus: 'failed' } : t)),
         {
-          id: 'err_' + Date.now(),
+          id: generateClientId('err'),
+          spaceId: effectiveSpaceId,
           role: 'assistant',
           banglaText: errMsg,
           engineMode: 'builtin',
+          turnStatus: 'failed',
         },
       ]);
       setAgentError(errMsg);
@@ -629,11 +645,12 @@ export default function VoiceTeacherView({
     }
   };
 
-  // Finish Press & Hold -> Release mic IMMEDIATELY -> Guard <350ms -> Send to Gemini
+  // Finish Press & Hold / Tap -> Release mic IMMEDIATELY -> Guard <350ms -> Soft chime -> Send to Gemini
   const finishHoldRecording = async (cancelled = false) => {
     const startedAt = pressStartedAtRef.current;
     const holdMs = startedAt ? Date.now() - startedAt : 0;
     holdingRef.current = false;
+    tapRecordingRef.current = false;
     pressStartedAtRef.current = 0;
     stopRecordingTimer();
 
@@ -652,12 +669,18 @@ export default function VoiceTeacherView({
         setAudioLevel(undefined);
         if (!agentCancelledRef.current) {
           setOrbState('idle');
-          setAgentNotice('কথা বলতে বাটনটি চেপে ধরে রাখুন');
+          setAgentNotice(
+            talkMode === 'tap'
+              ? 'কথা বলতে আইকনে ট্যাপ করুন, শেষ হলে আবার ট্যাপ করুন'
+              : 'কথা বলতে বাটনটি চেপে ধরে রাখুন'
+          );
         }
         return;
       }
 
+      const encStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const result = await activeRecorder.stopAndGetAudio();
+      const encodeMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - encStart);
       // Double-guard: ensure ZERO microphone resources remain open before waiting on Gemini!
       releaseAllMicrophoneResources();
 
@@ -669,11 +692,17 @@ export default function VoiceTeacherView({
       const { base64, mimeType, durationMs } = result;
       if (durationMs < 350 || !base64) {
         setOrbState('idle');
-        setAgentNotice('কথা বলতে বাটনটি চেপে ধরে রাখুন');
+        setAgentNotice(
+          talkMode === 'tap'
+            ? 'কথা বলতে আইকনে ট্যাপ করুন, শেষ হলে আবার ট্যাপ করুন'
+            : 'কথা বলতে বাটনটি চেপে ধরে রাখুন'
+        );
         return;
       }
 
-      await sendAudioTurnToTutor({ base64, mimeType });
+      // Soft instant acknowledgment chime so silence feels intentional
+      playAckChime();
+      await sendAudioTurnToTutor({ base64, mimeType, encodeMs });
     } finally {
       finishingRef.current = false;
     }
@@ -681,8 +710,7 @@ export default function VoiceTeacherView({
 
   const openAgentMode = async () => {
     unlockAudioPlayback();
-    playRequestSeqRef.current += 1;
-    stopSpeaking();
+    stopAndRecordBargeIn();
     cancelActiveRecorder();
     agentCancelledRef.current = false;
     setAgentNotice('');
@@ -706,6 +734,12 @@ export default function VoiceTeacherView({
     }
     setAgentOpen(true);
 
+    if (isQuotaExhausted) {
+      setAgentError('দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে।');
+      setAgentErrorType('quota_exhausted');
+      return;
+    }
+
     const status = await checkMicPermission();
     setMicStatus(status);
     if (status === 'denied') {
@@ -721,9 +755,10 @@ export default function VoiceTeacherView({
 
   const closeAgentMode = () => {
     agentCancelledRef.current = true;
-    playRequestSeqRef.current += 1;
+    tapRecordingRef.current = false;
+    holdingRef.current = false;
     cancelActiveRecorder();
-    stopSpeaking();
+    stopAndRecordBargeIn();
     setLiveTranscript('');
     setAgentNotice('');
     setAgentError('');
@@ -735,19 +770,19 @@ export default function VoiceTeacherView({
     }
   };
 
-  // Pure Press & Hold Pointer Handlers
-  const handleOrbPressStart = async () => {
+  const beginRecording = async (isTap = false) => {
     if (orbState === 'speaking') {
-      stopSpeaking();
+      stopAndRecordBargeIn();
       setOrbState('idle');
       return;
     }
     if (orbState === 'thinking' || sending || holdingRef.current) return;
 
-    if (!geminiKey) {
-      setAgentError('সরাসরি বাংলা ও কুয়েতি আরবি ভয়েস বুঝতে একটি ফ্রি Gemini API কী সেট করা প্রয়োজন।');
-      setAgentErrorType('missing_key');
+    if (isQuotaExhausted) {
+      setAgentError('দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে।');
+      setAgentErrorType('quota_exhausted');
       setOrbState('idle');
+      onOpenSettings?.('exhausted');
       return;
     }
 
@@ -763,11 +798,11 @@ export default function VoiceTeacherView({
       return;
     }
 
-    stopSpeaking();
-    playRequestSeqRef.current += 1;
+    stopAndRecordBargeIn();
     cancelActiveRecorder();
     agentCancelledRef.current = false;
     holdingRef.current = true;
+    tapRecordingRef.current = isTap;
     pressStartedAtRef.current = Date.now();
     setLiveTranscript('');
     setAgentNotice('');
@@ -787,6 +822,7 @@ export default function VoiceTeacherView({
       },
       onError: (err) => {
         holdingRef.current = false;
+        tapRecordingRef.current = false;
         stopRecordingTimer();
         recorderRef.current = null;
         releaseAllMicrophoneResources();
@@ -818,14 +854,17 @@ export default function VoiceTeacherView({
         recorderRef.current = null;
       }
       holdingRef.current = false;
+      tapRecordingRef.current = false;
       stopRecordingTimer();
       releaseAllMicrophoneResources();
       setOrbState('idle');
     }
   };
 
+  // Pure Press & Hold Pointer Handlers
+  const handleOrbPressStart = () => beginRecording(false);
+
   const handleOrbPressEnd = () => {
-    // Unlock BOTH HTMLAudioElement (for Gemini Native TTS) and speechSynthesis (fallback) synchronously!
     unlockAudioPlayback();
     if (!holdingRef.current && !recorderRef.current) {
       releaseAllMicrophoneResources();
@@ -842,12 +881,28 @@ export default function VoiceTeacherView({
     finishHoldRecording(true);
   };
 
+  // Tap-to-Speak Toggle Handler
+  const handleTapToggle = () => {
+    unlockAudioPlayback();
+    if (orbState === 'speaking') {
+      stopAndRecordBargeIn();
+      setOrbState('idle');
+      return;
+    }
+    if (orbState === 'listening' && (tapRecordingRef.current || recorderRef.current)) {
+      finishHoldRecording(false);
+      return;
+    }
+    beginRecording(true);
+  };
+
   const handleSelfMark = async (status) => {
     if (!user?.uid) return;
     setPracticedCount((c) => c + 1);
     const score = status === 'mastered' ? 92 : 40;
     const mistakeNote = status === 'weak' ? `"${currentPhrase.banglaPronunciation}" আবার রিভিশন দরকার।` : '';
     await upsertPhraseProgress(user.uid, {
+      spaceId: effectiveSpaceId,
       phraseId: currentPhrase.id,
       dayNumber: activeDay,
       status,
@@ -869,6 +924,8 @@ export default function VoiceTeacherView({
       .map((p) => p.banglaPronunciation);
 
     await logPracticeSession(user.uid, {
+      id: generateClientId('sess'),
+      spaceId: effectiveSpaceId,
       dayNumber: activeDay,
       topic: lesson.titleBn,
       mode,
@@ -893,16 +950,35 @@ export default function VoiceTeacherView({
         ? activeDay + 1
         : profile?.currentDay || activeDay;
 
+    // Preserve structured memory fields instead of blindly overwriting teacherMemory!
+    const existingSpace = profileRef.current?.spaces?.[effectiveSpaceId] || {};
+    const existingSummary =
+      existingSpace.teacherMemorySummary ||
+      profileRef.current?.teacherMemorySummary ||
+      profileRef.current?.teacherMemory ||
+      '';
+    const sessionSummary =
+      existingSummary ||
+      `দিন ${activeDay} (${lesson.titleBn}) ${durationMin} মিনিট অনুশীলন। মোট ${allMastered}টি বাক্য পারদর্শী।`;
+
     const updated = await saveLearnerProfile(user.uid, {
       totalPracticeMinutes: (profile?.totalPracticeMinutes || 0) + durationMin,
       streakDays: newStreak,
       lastStudyDate: getTodayISO(),
       confidenceScore: newConfidence,
       currentDay: nextDay,
-      teacherMemory: `সর্বশেষ দিন ${activeDay} (${lesson.titleBn}) ${durationMin} মিনিট অনুশীলন করেছে। মোট ${allMastered}টি বাক্য পারদর্শী।`.slice(
-        0,
-        580
-      ),
+      teacherMemory: sessionSummary.slice(0, 580),
+      teacherMemorySummary: sessionSummary.slice(0, 240),
+      spaces: {
+        ...(profileRef.current?.spaces || {}),
+        [effectiveSpaceId]: {
+          ...existingSpace,
+          currentDay: nextDay,
+          confidenceScore: newConfidence,
+          teacherMemorySummary: sessionSummary.slice(0, 240),
+          updatedAt: Date.now(),
+        },
+      },
     });
     onProfileUpdate?.({ ...profile, ...updated });
     setSessionSeconds(0);
@@ -984,32 +1060,66 @@ export default function VoiceTeacherView({
               {autoSpeak ? 'ভয়েস অন' : 'মিউট'}
             </button>
             <button
-              onClick={onOpenSettings}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold cursor-pointer ${
+              onClick={() => onOpenSettings?.(isQuotaExhausted ? 'exhausted' : 'manual')}
+              className={`inline-flex flex-col items-center justify-center px-2.5 py-1 rounded-xl text-[11px] font-bold cursor-pointer transition ${
                 engineStatus.error
                   ? 'bg-[#C84B4B] text-white'
-                  : engineStatus.mode === 'gemini'
+                  : geminiKey
                   ? 'bg-[#1D9A78] text-white'
-                  : 'bg-white/15 text-white'
+                  : isQuotaExhausted
+                  ? 'bg-[#FDECEC] text-[#9E2A2B] border border-[#F5C2C2]'
+                  : quota && quotaRemaining <= 5
+                  ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
+                  : 'bg-[#1D9A78] text-white'
               }`}
             >
-              {engineStatus.error ? (
-                <>
-                  <AlertCircle className="w-3 h-3" /> AI এরর — ঠিক করুন
-                </>
-              ) : engineStatus.mode === 'gemini' ? (
-                <>
-                  <Sparkles className="w-3 h-3 text-[#F9D976]" /> Gemini লাইভ
-                </>
-              ) : (
-                <>
-                  <KeyRound className="w-3 h-3 text-[#F9D976]" /> AI কী যোগ করুন
-                </>
+              <span className="inline-flex items-center gap-1 leading-tight">
+                {engineStatus.error ? (
+                  <>
+                    <AlertCircle className="w-3 h-3" /> AI এরর — ঠিক করুন
+                  </>
+                ) : geminiKey ? (
+                  <>
+                    <Sparkles className="w-3 h-3 text-[#F9D976]" /> নিজের AI কী ✓
+                  </>
+                ) : isQuotaExhausted ? (
+                  <>
+                    <KeyRound className="w-3 h-3" /> {toBnDigits(0)}/{toBnDigits(quotaLimit)} ফ্রি
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3 h-3 text-[#2ED8A7]" /> {toBnDigits(quotaRemaining)}/{toBnDigits(quotaLimit)} ফ্রি
+                  </>
+                )}
+              </span>
+              {!geminiKey && !engineStatus.error && !isQuotaExhausted && quotaRemaining > 5 && (
+                <span className="w-full h-1 bg-white/25 rounded-full overflow-hidden mt-0.5">
+                  <span
+                    className="block h-full bg-[#2ED8A7] rounded-full transition-all"
+                    style={{ width: `${Math.max(4, Math.round((quotaRemaining / quotaLimit) * 100))}%` }}
+                  />
+                </span>
               )}
             </button>
           </div>
         </div>
       </div>
+
+      {/* Low Quota Warm Gold Strip (1–5 free turns remaining) */}
+      {!geminiKey && quota && quotaRemaining >= 1 && quotaRemaining <= 5 && (
+        <div className="bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] px-4 py-2.5 rounded-2xl text-xs flex items-center justify-between gap-2">
+          <span className="font-semibold">
+            আর মাত্র {toBnDigits(quotaRemaining)}টি ফ্রি ভয়েস টার্ন বাকি!
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenSettings?.('manual')}
+            className="shrink-0 px-3 py-1 rounded-xl bg-[#0D5B4B] hover:bg-[#094438] text-white font-bold cursor-pointer"
+          >
+            কী যোগ
+          </button>
+        </div>
+      )}
 
       {/* Explicit Gemini Error Banner */}
       {engineStatus.error && (
@@ -1021,7 +1131,7 @@ export default function VoiceTeacherView({
             </span>
           </div>
           <button
-            onClick={onOpenSettings}
+            onClick={() => onOpenSettings?.('manual')}
             className="shrink-0 px-2.5 py-1 rounded-lg bg-[#9E2A2B] text-white font-bold cursor-pointer"
           >
             টেস্ট করুন
@@ -1287,12 +1397,17 @@ export default function VoiceTeacherView({
         </div>
       </div>
 
-      {/* Dedicated Full-Screen Agent Mode Overlay (Zero Mic Leak + Gemini Native TTS Charon) */}
+      {/* Dedicated Full-Screen Agent Mode Overlay (Zero Mic Leak + Gemini 3.8 Native TTS Charon + Tap/Hold + Latency HUD) */}
       <AgentModeOverlay
         isOpen={agentOpen}
         state={orbState}
         language={language}
         onLanguageChange={(nextLang) => setLanguage(nextLang)}
+        talkMode={talkMode}
+        onTalkModeChange={(nextMode) => {
+          if (orbState === 'listening') finishHoldRecording(true);
+          setTalkMode(nextMode);
+        }}
         micStatus={micStatus}
         onRequestMic={handleRequestMic}
         recordingSeconds={recordingSeconds}
@@ -1307,14 +1422,19 @@ export default function VoiceTeacherView({
         errorMessage={agentError}
         errorType={agentErrorType}
         audioLevel={audioLevel}
+        quota={quota}
+        hasByoKey={Boolean(geminiKey)}
+        showLatencyHud={showLatencyHud}
+        latencyMetrics={latencyMetrics}
         onPressStart={handleOrbPressStart}
         onPressEnd={handleOrbPressEnd}
         onPressCancel={handleOrbPressCancel}
+        onTapToggle={handleTapToggle}
         onReplayArabic={handleListenArabic}
         onReplayBangla={handleListenBangla}
-        onOpenSettings={() => {
+        onOpenSettings={(reason = 'manual') => {
           closeAgentMode();
-          onOpenSettings?.();
+          onOpenSettings?.(reason);
         }}
         onRetry={handleRequestMic}
         onClose={closeAgentMode}

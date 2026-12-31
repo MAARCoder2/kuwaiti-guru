@@ -1,18 +1,23 @@
 import React from 'react';
-import { AlertCircle, KeyRound, Mic, RotateCcw } from 'lucide-react';
+import { AlertCircle, KeyRound, Mic, RotateCcw, Gauge } from 'lucide-react';
 import { KuwaitiGuruAgentOrb } from './KuwaitiGuruAgentOrb';
 
-const STATUS_LABELS = {
-  idle: 'কথা বলতে চেপে ধরে রাখুন',
-  listening: 'রেকর্ড হচ্ছে... শেষ হলে আঙুল ছাড়ুন',
-  thinking: 'উস্তাদ কুয়েতি শুনছেন ও ভাবছেন...',
-  speaking: 'উস্তাদ কুয়েতি উত্তর দিচ্ছেন...',
-};
+function getStatusLabel(state, talkMode) {
+  if (state === 'listening') {
+    return talkMode === 'tap'
+      ? 'শুনছি... শেষ হলে আবার ট্যাপ করুন'
+      : 'রেকর্ড হচ্ছে... শেষ হলে আঙুল ছাড়ুন';
+  }
+  if (state === 'thinking') return 'উস্তাদ কুয়েতি শুনছেন ও ভাবছেন...';
+  if (state === 'speaking') return 'উস্তাদ কুয়েতি উত্তর দিচ্ছেন...';
+  return talkMode === 'tap' ? 'কথা বলতে আইকনে একবার ট্যাপ করুন' : 'কথা বলতে চেপে ধরে রাখুন';
+}
 
-const STATUS_HINTS = {
-  idle: 'বাংলা বা কুয়েতি আরবি—যেকোনো ভাষায় বলুন',
-  speaking: 'থামাতে আইকনে ট্যাপ করুন',
-};
+function getStatusHint(state) {
+  if (state === 'idle') return 'বাংলা বা কুয়েতি আরবি—যেকোনো ভাষায় বলুন';
+  if (state === 'speaking') return 'থামাতে আইকনে ট্যাপ করুন';
+  return '';
+}
 
 function formatDuration(sec = 0) {
   const m = Math.floor(sec / 60);
@@ -25,6 +30,8 @@ export function AgentModeOverlay({
   state = 'idle',
   language = 'bn',
   onLanguageChange,
+  talkMode = 'hold', // 'hold' | 'tap'
+  onTalkModeChange,
   micStatus = 'prompt', // 'prompt' | 'granted' | 'denied' | 'unsupported'
   onRequestMic,
   recordingSeconds = 0,
@@ -37,11 +44,16 @@ export function AgentModeOverlay({
   liveTranscript = '',
   noticeMessage = '',
   errorMessage = '',
-  errorType = '', // 'permission' | 'missing_key' | 'api' | 'general' | ''
+  errorType = '', // 'permission' | 'missing_key' | 'quota_exhausted' | 'api' | 'general' | ''
   audioLevel,
+  quota = null,
+  hasByoKey = false,
+  showLatencyHud = false,
+  latencyMetrics = null,
   onPressStart,
   onPressEnd,
   onPressCancel,
+  onTapToggle,
   onReplayArabic,
   onReplayBangla,
   onOpenSettings,
@@ -50,7 +62,9 @@ export function AgentModeOverlay({
 }) {
   if (!isOpen) return null;
 
-  const needsMicSetup = state === 'idle' && micStatus !== 'granted' && errorType !== 'missing_key';
+  const needsMicSetup =
+    state === 'idle' && micStatus !== 'granted' && errorType !== 'missing_key' && errorType !== 'quota_exhausted';
+
   const voiceBadgeText =
     voiceEngineMode === 'gemini'
       ? 'উস্তাদ AI ভয়েস'
@@ -60,9 +74,12 @@ export function AgentModeOverlay({
       ? 'লোকাল ভয়েস'
       : '';
 
+  const statusHint = getStatusHint(state);
+  const isTapMode = talkMode === 'tap';
+
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-[#FAF9F4]/95 backdrop-blur-md p-6"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-[#FAF9F4]/95 backdrop-blur-md p-5 sm:p-6"
       role="dialog"
       aria-modal="true"
       aria-label="উস্তাদ কুয়েতি এজেন্ট মোড"
@@ -84,12 +101,25 @@ export function AgentModeOverlay({
               {voiceBadgeText}
             </span>
           )}
+          {!hasByoKey && quota && (
+            <span
+              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                quota.remaining <= 0
+                  ? 'bg-[#FDECEC] text-[#9E2A2B] border border-[#F5C2C2]'
+                  : quota.remaining <= 5
+                  ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
+                  : 'bg-[#1D9A78]/15 text-[#0D5B4B]'
+              }`}
+            >
+              {quota.remaining}/{quota.freeTurnsLimit} ফ্রি
+            </span>
+          )}
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="এজেন্ট মোড বন্ধ করুন"
-          className="w-10 h-10 rounded-full bg-[#F4F0E5] hover:bg-[#EAE3D2] text-[#0D5B4B] flex items-center justify-center text-lg font-bold transition cursor-pointer"
+          className="w-10 h-10 rounded-full bg-[#F4F0E5] hover:bg-[#EAE3D2] text-[#0D5B4B] flex items-center justify-center text-lg font-bold transition cursor-pointer shrink-0"
         >
           ✕
         </button>
@@ -100,9 +130,10 @@ export function AgentModeOverlay({
         <KuwaitiGuruAgentOrb
           state={state}
           audioLevel={audioLevel}
-          onPressStart={onPressStart}
-          onPressEnd={onPressEnd}
-          onPressCancel={onPressCancel}
+          onPressStart={isTapMode ? undefined : onPressStart}
+          onPressEnd={isTapMode ? undefined : onPressEnd}
+          onPressCancel={isTapMode ? undefined : onPressCancel}
+          onClick={isTapMode ? onTapToggle : undefined}
         />
 
         {/* Live Recording Timer */}
@@ -114,14 +145,25 @@ export function AgentModeOverlay({
         )}
 
         <p className="mt-2 text-sm font-bold tracking-wide text-[#0D5B4B]">
-          {STATUS_LABELS[state] || STATUS_LABELS.idle}
+          {getStatusLabel(state, talkMode)}
         </p>
 
-        {STATUS_HINTS[state] && !errorMessage && !noticeMessage && !needsMicSetup && (
-          <p className="mt-1 text-xs text-[#4D635D]">{STATUS_HINTS[state]}</p>
+        {statusHint && !errorMessage && !noticeMessage && !needsMicSetup && (
+          <p className="mt-1 text-xs text-[#4F635E]">{statusHint}</p>
         )}
 
-        {/* One-Time Pre-Permission Gate (prevents Android OS popup from firing pointercancel mid-hold) */}
+        {/* Optional Latency HUD */}
+        {showLatencyHud && latencyMetrics && (
+          <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#EFEAE0] border border-[#D8D1C2] text-[10px] font-mono text-[#1A2624]">
+            <Gauge className="w-3 h-3 text-[#0D5B4B]" />
+            <span>enc {latencyMetrics.encodeMs ?? 0}ms</span>
+            <span>llm {latencyMetrics.llmMs ?? 0}ms</span>
+            <span>tts {latencyMetrics.ttsMs ?? 0}ms</span>
+            <strong className="text-[#0D5B4B]">tot {latencyMetrics.totalMs ?? 0}ms</strong>
+          </div>
+        )}
+
+        {/* One-Time Pre-Permission Gate */}
         {needsMicSetup && micStatus !== 'denied' && micStatus !== 'unsupported' && (
           <button
             type="button"
@@ -133,41 +175,43 @@ export function AgentModeOverlay({
           </button>
         )}
 
-        {/* Live Transcript Preview when Gemini understood speech */}
+        {/* Live Transcript Preview */}
         {liveTranscript && state !== 'listening' && (
           <div className="mt-3 w-full rounded-2xl bg-[#0D5B4B]/8 border border-[#0D5B4B]/15 px-4 py-2 text-xs font-semibold text-[#0D5B4B]">
             আপনি বলেছেন: “{liveTranscript}”
           </div>
         )}
 
-        {/* Friendly non-scary hint (short tap / cancel / no audio) */}
+        {/* Friendly non-scary hint */}
         {noticeMessage && !errorMessage && (
           <div className="mt-3 w-full rounded-2xl bg-[#FDF7E9] border border-[#EEDBB0] px-4 py-2.5 text-xs font-semibold text-[#7C5511]">
             {noticeMessage}
           </div>
         )}
 
-        {/* Missing Gemini API Key state */}
-        {errorType === 'missing_key' && (
+        {/* 30 Free Voice Turns Exhausted or Missing Key */}
+        {(errorType === 'missing_key' || errorType === 'quota_exhausted') && (
           <div className="mt-3 w-full rounded-2xl bg-[#FDF7E9] border border-[#EEDBB0] px-4 py-3.5 text-xs text-[#7C5511] space-y-2.5">
             <p className="font-semibold leading-relaxed">
-              {errorMessage || 'বাংলা ও কুয়েতি আরবি ভয়েস সরাসরি বুঝতে একটি ফ্রি Gemini API কী প্রয়োজন।'}
+              {errorType === 'quota_exhausted'
+                ? 'দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে। আনলিমিটেড চালিয়ে যেতে ফ্রি Gemini API কী যোগ করুন।'
+                : errorMessage || 'বাংলা ও কুয়েতি আরবি ভয়েস সরাসরি বুঝতে একটি ফ্রি Gemini API কী প্রয়োজন।'}
             </p>
             {onOpenSettings && (
               <button
                 type="button"
-                onClick={onOpenSettings}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0D5B4B] text-white font-bold text-xs cursor-pointer"
+                onClick={() => onOpenSettings(errorType === 'quota_exhausted' ? 'exhausted' : 'manual')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0D5B4B] hover:bg-[#094438] text-white font-bold text-xs cursor-pointer"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                Gemini API কী সেট করুন
+                ফ্রি API কী যোগ করুন
               </button>
             )}
           </div>
         )}
 
         {/* Mic permission denied or API error notice */}
-        {errorMessage && errorType !== 'missing_key' && (
+        {errorMessage && errorType !== 'missing_key' && errorType !== 'quota_exhausted' && (
           <div className="mt-3 w-full rounded-2xl bg-[#FDECEC] border border-[#F5C2C2] px-4 py-3 text-xs text-[#9E2A2B] space-y-2">
             <div className="flex items-start justify-center gap-2 text-left">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -177,7 +221,7 @@ export function AgentModeOverlay({
               {errorType === 'api' && onOpenSettings && (
                 <button
                   type="button"
-                  onClick={onOpenSettings}
+                  onClick={() => onOpenSettings('manual')}
                   className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#9E2A2B] text-white font-bold text-xs cursor-pointer"
                 >
                   <KeyRound className="w-3 h-3" />
@@ -198,9 +242,9 @@ export function AgentModeOverlay({
           </div>
         )}
 
-        {/* Live Arabic + Bangla Subtitle Card with Replay Buttons */}
+        {/* Live Arabic + Bangla Subtitle Card */}
         {(arabicSubtitle || banglaSubtitle) && state !== 'listening' && (
-          <div className="mt-4 w-full rounded-2xl bg-white/90 border border-[#EAE4D6] px-5 py-4 shadow-sm max-h-[34vh] overflow-y-auto">
+          <div className="mt-4 w-full rounded-2xl bg-white/90 border border-[#E6E0D3] px-5 py-4 shadow-sm max-h-[32vh] overflow-y-auto">
             {arabicSubtitle && (
               <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
                 {arabicSubtitle}
@@ -238,7 +282,7 @@ export function AgentModeOverlay({
               </div>
             )}
             {banglaSubtitle && (
-              <p className="mt-2.5 text-sm text-[#364943] leading-relaxed whitespace-pre-line">
+              <p className="mt-2.5 text-sm text-[#1A2624] leading-relaxed whitespace-pre-line">
                 {banglaSubtitle}
               </p>
             )}
@@ -251,14 +295,37 @@ export function AgentModeOverlay({
         )}
       </div>
 
-      {/* Bottom Controls: Language Focus Pill */}
-      <div className="w-full max-w-md flex items-center justify-center pb-2">
+      {/* Bottom Controls: Talk Mode Toggle (Hold | Tap) + Language Focus Pill */}
+      <div className="w-full max-w-md flex flex-col items-center gap-2 pb-1">
+        {typeof onTalkModeChange === 'function' && (
+          <div className="inline-flex bg-[#EFEAE0] p-0.5 rounded-full border border-[#D8D1C2]">
+            <button
+              type="button"
+              onClick={() => onTalkModeChange('hold')}
+              className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer ${
+                talkMode === 'hold' ? 'bg-white text-[#0D5B4B] shadow-xs' : 'text-[#4F635E]'
+              }`}
+            >
+              চেপে ধরে বলুন
+            </button>
+            <button
+              type="button"
+              onClick={() => onTalkModeChange('tap')}
+              className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer ${
+                talkMode === 'tap' ? 'bg-white text-[#0D5B4B] shadow-xs' : 'text-[#4F635E]'
+              }`}
+            >
+              ট্যাপ করে বলুন
+            </button>
+          </div>
+        )}
+
         <div className="inline-flex bg-[#F4F0E5] p-1 rounded-full border border-[#E5DEC9]">
           <button
             type="button"
             onClick={() => onLanguageChange('ar')}
             className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
-              language === 'ar' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4D635D]'
+              language === 'ar' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4F635E]'
             }`}
           >
             আরবি প্র্যাকটিস
@@ -267,7 +334,7 @@ export function AgentModeOverlay({
             type="button"
             onClick={() => onLanguageChange('bn')}
             className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
-              language === 'bn' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4D635D]'
+              language === 'bn' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4F635E]'
             }`}
           >
             বাংলা + আরবি

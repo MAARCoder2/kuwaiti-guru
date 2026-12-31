@@ -1,12 +1,80 @@
-import React, { useState } from 'react';
-import { X, KeyRound, ExternalLink, Check, Trash2, Loader2, AlertCircle, Sparkles } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  X,
+  KeyRound,
+  ExternalLink,
+  Check,
+  Trash2,
+  Loader2,
+  AlertCircle,
+  Sparkles,
+  BookOpen,
+  ArrowLeft,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  ClipboardPaste,
+  ShieldCheck,
+  Gauge,
+} from 'lucide-react';
 import { testGeminiKey } from '../lib/teacherEngine';
+import { FREE_TURNS_LIMIT } from '../lib/apiClient';
 
-export default function SettingsModal({ geminiKey, onSave, onClose }) {
+/**
+ * Unified 2-View Modal:
+ *  - View 1 ('setup'): Key Setup / 30-Turn Exhausted Popup (with masked input, show/hide, 1-tap Paste, Test, Save, offline escape)
+ *  - View 2 ('guide'): 4-Step In-App Bangla Guidebook linking straight to Google AI Studio
+ */
+export default function SettingsModal({
+  geminiKey,
+  quota = null,
+  reason = 'manual', // 'manual' | 'exhausted'
+  showLatencyHud = false,
+  onToggleLatencyHud,
+  onSave,
+  onClose,
+}) {
+  const [view, setView] = useState('setup'); // 'setup' | 'guide'
   const [val, setVal] = useState(geminiKey || '');
+  const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null); // { ok: boolean, model?: string, error?: string }
+  const [pasteNotice, setPasteNotice] = useState('');
   const [saved, setSaved] = useState(false);
+  const inputRef = useRef(null);
+
+  const isExhausted =
+    reason === 'exhausted' || (quota && Number(quota.remaining) <= 0 && !geminiKey);
+  const limit = Number(quota?.freeTurnsLimit) || FREE_TURNS_LIMIT;
+  const used = Math.min(limit, Math.max(0, Number(quota?.freeTurnsUsed) || (isExhausted ? limit : 0)));
+
+  useEffect(() => {
+    if (view === 'setup') {
+      const t = setTimeout(() => inputRef.current?.focus(), 60);
+      return () => clearTimeout(t);
+    }
+  }, [view]);
+
+  const handlePaste = async () => {
+    setPasteNotice('');
+    try {
+      if (navigator?.clipboard?.readText) {
+        const txt = await navigator.clipboard.readText();
+        const trimmed = String(txt || '').trim();
+        if (trimmed) {
+          setVal(trimmed);
+          setTestResult(null);
+          setPasteNotice('পেস্ট হয়েছে ✓');
+          setTimeout(() => setPasteNotice(''), 2000);
+          return;
+        }
+      }
+      setPasteNotice('ক্লিপবোর্ড খালি — ইনপুট বক্সে চেপে ধরে পেস্ট করুন।');
+    } catch {
+      setPasteNotice('ব্রাউজার অনুমতি দেয়নি — ইনপুট বক্সে চেপে ধরে পেস্ট করুন।');
+      inputRef.current?.focus();
+    }
+  };
 
   const handleTest = async () => {
     const key = val.trim();
@@ -24,7 +92,6 @@ export default function SettingsModal({ geminiKey, onSave, onClose }) {
   const handleSave = async () => {
     const key = val.trim();
     if (key && !testResult?.ok) {
-      // Quick auto-verify before saving so broken keys are caught immediately
       setTesting(true);
       const res = await testGeminiKey(key);
       setTesting(false);
@@ -40,121 +107,286 @@ export default function SettingsModal({ geminiKey, onSave, onClose }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-xl border border-[#E6E0D3] space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-xl bg-[#0D5C4B]/10 text-[#0D5C4B] flex items-center justify-center">
-              <KeyRound className="w-4 h-4" />
+    <div
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+      aria-label={view === 'guide' ? 'ফ্রি API কী গাইডবুক' : 'Google Gemini AI সেটিংস'}
+    >
+      <div className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-xl border border-[#E6E0D3] space-y-4 my-auto">
+        {view === 'setup' ? (
+          <>
+            {/* Header */}
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    isExhausted ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]' : 'bg-[#E3F5EE] text-[#0D5B4B]'
+                  }`}
+                >
+                  <KeyRound className="w-4.5 h-4.5" />
+                </div>
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-[#1A2624] leading-snug">
+                    {isExhausted
+                      ? 'দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে'
+                      : 'Google Gemini AI সেটিংস'}
+                  </h3>
+                  {!isExhausted && (
+                    <p className="text-xs text-[#4F635E] mt-0.5">
+                      আনলিমিটেড ফ্রি ভয়েস প্র্যাকটিসের জন্য নিজের Google AI Studio কী যোগ করুন
+                    </p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="বন্ধ করুন"
+                className="w-8 h-8 rounded-full hover:bg-[#F4F0E5] flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4 text-[#4F635E]" />
+              </button>
             </div>
-            <h3 className="text-lg font-bold text-[#1A2624]">Google Gemini AI সেটিংস</h3>
-          </div>
-          <button
-            onClick={onClose}
-            className="w-8 h-8 rounded-full hover:bg-[#F3EFE6] flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
 
-        <p className="text-sm text-[#4F635E] leading-relaxed">
-          একজন <strong>আসল মানুষের মতো</strong> উস্তাদ কুয়েতির সাথে যেকোনো প্রশ্ন, সমস্যা ও মুক্ত কথোপকথনের জন্য আপনার ফ্রি Google AI Studio কী যোগ করুন।
-        </p>
+            {/* Quota Summary Strip */}
+            {(quota || isExhausted) && (
+              <div
+                className={`rounded-2xl px-3.5 py-2.5 border text-xs flex items-center justify-between gap-2 ${
+                  isExhausted
+                    ? 'bg-[#FDECEC] border-[#F5C2C2] text-[#9E2A2B]'
+                    : 'bg-[#E3F5EE] border-[#B5DFD2] text-[#0D5B4B]'
+                }`}
+              >
+                <span className="font-bold">
+                  ব্যবহৃত ফ্রি টার্ন: {used} / {limit} ({Math.round((used / limit) * 100)}%)
+                </span>
+                <span className="font-semibold">
+                  {isExhausted ? 'কী যোগ করলে আনলিমিটেড!' : `বাকি ${Math.max(0, limit - used)}টি`}
+                </span>
+              </div>
+            )}
 
-        <ol className="text-xs text-[#4F635E] bg-[#FBF9F4] rounded-2xl p-3.5 space-y-1.5 list-decimal list-inside border border-[#EFEADE]">
-          <li>
+            {/* Highlighted Guidebook CTA */}
+            <button
+              type="button"
+              onClick={() => setView('guide')}
+              className="w-full py-3 px-4 rounded-2xl bg-[#FDF7E9] hover:bg-[#F9EED2] border border-[#EEDBB0] text-[#7C5511] text-sm font-bold flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer shadow-xs"
+            >
+              <BookOpen className="w-4 h-4 shrink-0" />
+              <span>📘 কীভাবে ফ্রি API কী বানাবেন? (গাইডবুক)</span>
+            </button>
+
+            {/* API Key Input with Show/Hide + 1-Tap Paste */}
+            <div className="space-y-2">
+              <label htmlFor="gemini-api-key-input" className="block text-xs font-bold text-[#1A2624]">
+                আপনার Gemini API Key
+              </label>
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <input
+                    ref={inputRef}
+                    id="gemini-api-key-input"
+                    type={showKey ? 'text' : 'password'}
+                    value={val}
+                    onChange={(e) => {
+                      setVal(e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder="AIza..."
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="w-full pl-3.5 pr-10 py-2.5 rounded-xl border border-[#D8D1C2] bg-[#FBF9F4] text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#0D5B4B]/30 focus:border-[#0D5B4B]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((s) => !s)}
+                    aria-label={showKey ? 'লুকান' : 'দেখান'}
+                    title={showKey ? 'লুকান' : 'দেখান'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#4F635E] hover:bg-[#EFEAE0] cursor-pointer"
+                  >
+                    {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={handlePaste}
+                  className="px-3 py-2.5 rounded-xl bg-[#F4F0E5] hover:bg-[#EAE3D2] border border-[#D8D1C2] text-[#0D5B4B] text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  পেস্ট
+                </button>
+              </div>
+              {pasteNotice && <p className="text-[11px] font-semibold text-[#0D5B4B]">{pasteNotice}</p>}
+
+              <button
+                type="button"
+                onClick={handleTest}
+                disabled={testing || !val.trim()}
+                className="w-full py-2.5 rounded-xl border border-[#0D5B4B]/35 text-[#0D5B4B] bg-[#E3F5EE]/60 hover:bg-[#E3F5EE] text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                {testing ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> কানেকশন চেক করা হচ্ছে...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" /> ✦ টেস্ট করুন
+                  </>
+                )}
+              </button>
+            </div>
+
+            {testResult?.ok && (
+              <div className="flex items-start gap-2 text-xs bg-[#E3F5EE] border border-[#B5DFD2] text-[#0D5B4B] px-3.5 py-2.5 rounded-xl font-semibold">
+                <Check className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  সফলভাবে কানেক্ট হয়েছে! সক্রিয় মডেল: <code className="font-mono">{testResult.model}</code>
+                </span>
+              </div>
+            )}
+
+            {testResult && !testResult.ok && (
+              <div className="flex items-start gap-2 text-xs bg-[#FDECEC] border border-[#F5C2C2] text-[#9E2A2B] px-3.5 py-2.5 rounded-xl">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{testResult.error}</span>
+              </div>
+            )}
+
+            {/* Privacy Note */}
+            <div className="flex items-start gap-2 text-[11px] text-[#4F635E] bg-[#FAF9F4] rounded-xl px-3 py-2 border border-[#EFEAE0]">
+              <ShieldCheck className="w-4 h-4 text-[#0D5B4B] shrink-0 mt-0.5" />
+              <span>আপনার কী শুধু আপনার ব্রাউজারেই থাকবে—অন্য কেউ দেখতে পারবে না।</span>
+            </div>
+
+            {/* Optional Latency HUD Toggle */}
+            {typeof onToggleLatencyHud === 'function' && (
+              <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FAF9F4] border border-[#EFEAE0] cursor-pointer">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[#1A2624]">
+                  <Gauge className="w-3.5 h-3.5 text-[#0D5B4B]" />
+                  ল্যাটেন্সি HUD দেখান (ডেভ/স্পিড মাপুন)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(showLatencyHud)}
+                  onChange={(e) => onToggleLatencyHud(e.target.checked)}
+                  className="accent-[#0D5B4B] w-4 h-4 cursor-pointer"
+                />
+              </label>
+            )}
+
+            {/* Footer Actions */}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {geminiKey ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVal('');
+                    onSave('');
+                    onClose();
+                  }}
+                  className="px-3 py-2.5 rounded-xl text-[#9E2A2B] bg-[#FDECEC] border border-[#F5C2C2] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> মুছে ফেলুন
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="text-xs font-semibold text-[#4F635E] hover:text-[#0D5B4B] underline underline-offset-2 cursor-pointer"
+                >
+                  আপাতত অফলাইনে পড়ি
+                </button>
+              )}
+
+              <div className="flex gap-2">
+                {geminiKey && (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-3.5 py-2.5 rounded-xl border border-[#D8D1C2] text-xs font-semibold text-[#1A2624] cursor-pointer"
+                  >
+                    বন্ধ
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSave}
+                  disabled={testing}
+                  className="px-5 py-2.5 rounded-xl bg-[#0D5B4B] hover:bg-[#094438] text-white text-sm font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  {saved ? <Check className="w-4 h-4" /> : null}
+                  {saved ? 'সেভ হয়েছে' : 'সেভ ও চালু করুন'}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          /* View 2: In-App 4-Step Bangla Guidebook */
+          <>
+            <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#EFEAE0]">
+              <button
+                type="button"
+                onClick={() => setView('setup')}
+                className="inline-flex items-center gap-1 text-xs font-bold text-[#0D5B4B] hover:bg-[#E3F5EE] px-2.5 py-1.5 rounded-xl cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                ← ফিরে যান
+              </button>
+              <span className="px-2.5 py-1 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-[11px] font-bold">
+                গাইডবুক (২ মিনিট)
+              </span>
+            </div>
+
             <a
               href="https://aistudio.google.com/apikey"
               target="_blank"
               rel="noopener noreferrer"
-              className="text-[#0D5C4B] font-bold underline inline-flex items-center gap-1"
+              className="w-full py-3 px-4 rounded-2xl bg-[#0D5B4B] hover:bg-[#094438] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer"
             >
-              Google AI Studio <ExternalLink className="w-3 h-3" />
-            </a>{' '}
-            খুলে <strong>Create API key</strong> এ ক্লিক করুন (ফ্রি)
-          </li>
-          <li>কী-টি কপি করে নিচে পেস্ট করুন (নতুন কী অ্যাক্টিভ হতে ১ মিনিট লাগতে পারে)</li>
-          <li><strong>টেস্ট করুন</strong> চেপে কানেকশন নিশ্চিত করে <strong>সেভ করুন</strong></li>
-        </ol>
+              Google AI Studio-তে যান <ExternalLink className="w-4 h-4" />
+            </a>
 
-        <div className="space-y-2">
-          <label className="block text-xs font-bold text-[#1A2624]">আপনার Gemini API Key</label>
-          <input
-            type="password"
-            value={val}
-            onChange={(e) => {
-              setVal(e.target.value);
-              setTestResult(null);
-            }}
-            placeholder="AIza..."
-            className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C2] bg-[#FBF9F4] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C4B]/30 focus:border-[#0D5C4B]"
-          />
-          <button
-            type="button"
-            onClick={handleTest}
-            disabled={testing || !val.trim()}
-            className="w-full py-2.5 rounded-xl border border-[#0D5C4B]/35 text-[#0D5C4B] bg-[#0D5C4B]/5 hover:bg-[#0D5C4B]/10 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {testing ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" /> কানেকশন চেক করা হচ্ছে...
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-3.5 h-3.5" /> কানেকশন টেস্ট করুন
-              </>
-            )}
-          </button>
-        </div>
+            <div className="space-y-2.5">
+              {[
+                {
+                  n: '১',
+                  text: 'Google অ্যাকাউন্ট দিয়ে লগইন করুন।',
+                },
+                {
+                  n: '২',
+                  text: '"Create API key" বাটনে ট্যাপ করুন (ডিফল্ট প্রজেক্ট বেছে নিন)।',
+                },
+                {
+                  n: '৩',
+                  text: 'তৈরি হওয়া AIza... কোডটি Copy করুন (নতুন কী সক্রিয় হতে ৩০–৬০ সেকেন্ড লাগতে পারে)।',
+                },
+                {
+                  n: '৪',
+                  text: 'এই অ্যাপে ফিরে এসে Paste করে টেস্ট করুন (সতর্কতা: কী-টি কাউকে শেয়ার করবেন না)।',
+                },
+              ].map((item) => (
+                <div
+                  key={item.n}
+                  className="flex items-start gap-3 p-3 rounded-2xl bg-[#FAF9F4] border border-[#E6E0D3]"
+                >
+                  <span className="w-7 h-7 rounded-full bg-[#0D5B4B] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                    {item.n}
+                  </span>
+                  <p className="text-xs sm:text-sm text-[#1A2624] leading-relaxed font-medium">{item.text}</p>
+                </div>
+              ))}
+            </div>
 
-        {testResult?.ok && (
-          <div className="flex items-start gap-2 text-xs bg-[#E3F5EE] border border-[#B5DFD2] text-[#0D5C4B] px-3.5 py-2.5 rounded-xl font-semibold">
-            <Check className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>
-              সফলভাবে কানেক্ট হয়েছে! সক্রিয় মডেল: <code className="font-mono">{testResult.model}</code>
-            </span>
-          </div>
+            <button
+              type="button"
+              onClick={() => setView('setup')}
+              className="w-full py-3 px-4 rounded-2xl bg-[#E0B85D] hover:bg-[#C58B2A] hover:text-white text-[#1A2624] text-sm font-bold flex items-center justify-center gap-2 transition cursor-pointer"
+            >
+              কপি করেছি — এবার কী বসাব <ArrowRight className="w-4 h-4" />
+            </button>
+          </>
         )}
-
-        {testResult && !testResult.ok && (
-          <div className="flex items-start gap-2 text-xs bg-[#FDECEC] border border-[#F5C2C2] text-[#9E2A2B] px-3.5 py-2.5 rounded-xl">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{testResult.error}</span>
-          </div>
-        )}
-
-        <div className="flex items-center justify-between gap-2 pt-1">
-          {geminiKey ? (
-            <button
-              onClick={() => {
-                setVal('');
-                onSave('');
-                onClose();
-              }}
-              className="px-3 py-2.5 rounded-xl text-[#A83232] bg-[#FDECEC] text-xs font-bold flex items-center gap-1 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> মুছে ফেলুন
-            </button>
-          ) : (
-            <div />
-          )}
-          <div className="flex gap-2">
-            <button
-              onClick={onClose}
-              className="px-4 py-2.5 rounded-xl border border-[#D8D1C2] text-sm font-semibold text-[#1A2624] cursor-pointer"
-            >
-              বন্ধ
-            </button>
-            <button
-              onClick={handleSave}
-              disabled={testing}
-              className="px-5 py-2.5 rounded-xl bg-[#0D5C4B] text-white text-sm font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-            >
-              {saved ? <Check className="w-4 h-4" /> : null}
-              {saved ? 'সেভ হয়েছে' : 'সেভ ও চালু করুন'}
-            </button>
-          </div>
-        </div>
       </div>
     </div>
   );
