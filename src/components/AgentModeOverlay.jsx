@@ -1,13 +1,20 @@
 import React, { useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, KeyRound, Mic, RotateCcw, Gauge } from 'lucide-react';
+import { AlertCircle, KeyRound, Mic, MicOff, RotateCcw, Gauge, Radio, PhoneOff } from 'lucide-react';
 import { KuwaitiGuruAgentOrb } from './KuwaitiGuruAgentOrb';
 
 function toBn(n) {
   return String(n).replace(/\d/g, (d) => ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'][Number(d)]);
 }
 
-function getStatusLabel(state, talkMode) {
+function getStatusLabel(state, talkMode, agentEngineMode, liveMuted) {
+  if (agentEngineMode === 'live') {
+    if (liveMuted) return 'মাইক মিউট করা আছে';
+    if (state === 'thinking') return 'লাইভ সংযোগ তৈরি হচ্ছে...';
+    if (state === 'speaking') return 'উস্তাদ কুয়েতি বলছেন (কথা বললে থামবেন)...';
+    if (state === 'listening') return 'লাইভ শুনছি... সরাসরি বাংলা বা কুয়েতি বলুন';
+    return 'লাইভ সেশন শুরু করতে প্রস্তুত';
+  }
   if (state === 'listening') {
     return talkMode === 'tap'
       ? 'শুনছি... শেষ হলে আবার ট্যাপ করুন'
@@ -18,7 +25,12 @@ function getStatusLabel(state, talkMode) {
   return talkMode === 'tap' ? 'কথা বলতে আইকনে একবার ট্যাপ করুন' : 'কথা বলতে চেপে ধরে রাখুন';
 }
 
-function getStatusHint(state) {
+function getStatusHint(state, agentEngineMode) {
+  if (agentEngineMode === 'live') {
+    if (state === 'listening') return 'সহজভাবে কথা বলুন — কোনো বাটন চাপতে হবে না';
+    if (state === 'speaking') return 'মাঝখানে কথা বললেই উস্তাদ থেমে শুনবেন';
+    return '';
+  }
   if (state === 'idle') return 'বাংলা বা কুয়েতি আরবি—যেকোনো ভাষায় বলুন';
   if (state === 'speaking') return 'থামাতে আইকনে ট্যাপ করুন';
   return '';
@@ -35,6 +47,12 @@ export function AgentModeOverlay({
   state = 'idle',
   language = 'bn',
   onLanguageChange,
+  agentEngineMode = 'cascade', // 'cascade' | 'live'
+  onAgentEngineModeChange,
+  liveMuted = false,
+  onToggleLiveMute,
+  onRestartLive,
+  onEndLive,
   talkMode = 'hold', // 'hold' | 'tap'
   onTalkModeChange,
   micStatus = 'prompt', // 'prompt' | 'granted' | 'denied' | 'unsupported'
@@ -45,11 +63,13 @@ export function AgentModeOverlay({
   banglaSubtitle = '',
   banglaTextForReplay = '',
   hasBanglaTts = true,
-  voiceEngineMode = '', // 'gemini' | 'local' | 'quota' | ''
+  voiceEngineMode = '', // 'gemini' | 'local' | 'quota' | 'live' | ''
+  voiceEngineReason = '',
+  ttsModel = 'gemini-3.8-flash-tts',
   liveTranscript = '',
   noticeMessage = '',
   errorMessage = '',
-  errorType = '', // 'permission' | 'missing_key' | 'quota_exhausted' | 'api' | 'general' | ''
+  errorType = '', // 'permission' | 'missing_key' | 'quota_exhausted' | 'api' | 'live_timeout' | 'general' | ''
   audioLevel,
   quota = null,
   hasByoKey = false,
@@ -76,19 +96,29 @@ export function AgentModeOverlay({
 
   if (!isOpen) return null;
 
+  const isLive = agentEngineMode === 'live';
   const needsMicSetup =
-    state === 'idle' && micStatus !== 'granted' && errorType !== 'missing_key' && errorType !== 'quota_exhausted';
+    !isLive &&
+    state === 'idle' &&
+    micStatus !== 'granted' &&
+    errorType !== 'missing_key' &&
+    errorType !== 'quota_exhausted';
 
+  const isStudioTts = String(ttsModel || '').includes('flash-tts') && !String(ttsModel || '').includes('lite');
   const voiceBadgeText =
-    voiceEngineMode === 'gemini'
-      ? 'উস্তাদ AI ভয়েস'
+    isLive || voiceEngineMode === 'live'
+      ? 'AI লাইভ'
+      : voiceEngineMode === 'gemini'
+      ? isStudioTts
+        ? 'AI স্টুডিও ভয়েস'
+        : 'AI দ্রুত ভয়েস'
       : voiceEngineMode === 'quota'
-      ? 'লোকাল ভয়েস (কোটা লিমিট)'
+      ? `লোকাল ভয়েস (${voiceEngineReason || '429 কোটা লিমিট'})`
       : voiceEngineMode === 'local'
-      ? 'লোকাল ভয়েস'
+      ? `লোকাল ভয়েস${voiceEngineReason ? ` (${voiceEngineReason})` : ''}`
       : '';
 
-  const statusHint = getStatusHint(state);
+  const statusHint = getStatusHint(state, agentEngineMode);
   const isTapMode = talkMode === 'tap';
 
   const overlayContent = (
@@ -99,54 +129,84 @@ export function AgentModeOverlay({
       aria-label="উস্তাদ কুয়েতি এজেন্ট মোড"
     >
       {/* Top Bar */}
-      <div className="w-full max-w-md flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-[#0D5B4B]/10 text-[#0D5B4B]">
-            উস্তাদ কুয়েতি • এজেন্ট মোড
-          </span>
-          {voiceBadgeText && (
-            <span
-              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                voiceEngineMode === 'gemini'
-                  ? 'bg-[#2ED8A7]/18 text-[#094438]'
-                  : 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
-              }`}
-            >
-              {voiceBadgeText}
+      <div className="w-full max-w-md flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-[#0D5B4B]/10 text-[#0D5B4B]">
+              {isLive && <span className="w-2 h-2 rounded-full bg-[#2ED8A7] animate-pulse" />}
+              উস্তাদ কুয়েতি
             </span>
-          )}
-          {hasByoKey ? (
-            <button
-              type="button"
-              onClick={() => onOpenSettings?.('manual')}
-              className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#E3F5EE] text-[#0D5B4B] border border-[#B5DFD2] cursor-pointer"
-            >
-              নিজের কী ✓{quota ? ` • ফ্রি ${toBn(quota.remaining)}/${toBn(quota.freeTurnsLimit)}` : ''}
-            </button>
-          ) : quota ? (
-            <button
-              type="button"
-              onClick={() => onOpenSettings?.(quota.remaining <= 0 ? 'exhausted' : 'manual')}
-              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold cursor-pointer ${
-                quota.remaining <= 0
-                  ? 'bg-[#FDECEC] text-[#9E2A2B] border border-[#F5C2C2]'
-                  : quota.remaining <= 5
-                  ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
-                  : 'bg-[#1D9A78]/15 text-[#0D5B4B]'
-              }`}
-            >
-              {toBn(quota.remaining)}/{toBn(quota.freeTurnsLimit)} ফ্রি
-            </button>
-          ) : null}
+            {voiceBadgeText && (
+              <span
+                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  isLive || voiceEngineMode === 'gemini' || voiceEngineMode === 'live'
+                    ? 'bg-[#2ED8A7]/18 text-[#094438]'
+                    : 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
+                }`}
+              >
+                {voiceBadgeText}
+              </span>
+            )}
+            {hasByoKey ? (
+              <button
+                type="button"
+                onClick={() => onOpenSettings?.('manual')}
+                className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#E3F5EE] text-[#0D5B4B] border border-[#B5DFD2] cursor-pointer"
+              >
+                নিজের কী ✓{quota ? ` • ফ্রি ${toBn(quota.remaining)}/${toBn(quota.freeTurnsLimit)}` : ''}
+              </button>
+            ) : quota ? (
+              <button
+                type="button"
+                onClick={() => onOpenSettings?.(quota.remaining <= 0 ? 'exhausted' : 'manual')}
+                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold cursor-pointer ${
+                  quota.remaining <= 0
+                    ? 'bg-[#FDECEC] text-[#9E2A2B] border border-[#F5C2C2]'
+                    : quota.remaining <= 5
+                    ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
+                    : 'bg-[#1D9A78]/15 text-[#0D5B4B]'
+                }`}
+              >
+                {toBn(quota.remaining)}/{toBn(quota.freeTurnsLimit)} ফ্রি
+              </button>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="এজেন্ট মোড বন্ধ করুন"
+            className="w-10 h-10 rounded-full bg-[#F4F0E5] hover:bg-[#EAE3D2] text-[#0D5B4B] flex items-center justify-center text-lg font-bold transition cursor-pointer shrink-0"
+          >
+            ✕
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="এজেন্ট মোড বন্ধ করুন"
-          className="w-10 h-10 rounded-full bg-[#F4F0E5] hover:bg-[#EAE3D2] text-[#0D5B4B] flex items-center justify-center text-lg font-bold transition cursor-pointer shrink-0"
-        >
-          ✕
-        </button>
+
+        {/* Mode Switch Pill: Cascade (Default) | Live Mode (BYO) */}
+        {typeof onAgentEngineModeChange === 'function' && (
+          <div className="flex justify-center">
+            <div className="inline-flex bg-[#EFEAE0] p-0.5 rounded-full border border-[#D8D1C2]">
+              <button
+                type="button"
+                onClick={() => onAgentEngineModeChange('cascade')}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer ${
+                  !isLive ? 'bg-white text-[#0D5B4B] shadow-xs' : 'text-[#4F635E]'
+                }`}
+              >
+                সাধারণ মোড
+              </button>
+              <button
+                type="button"
+                onClick={() => onAgentEngineModeChange('live')}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold transition inline-flex items-center gap-1 cursor-pointer ${
+                  isLive ? 'bg-[#0D5B4B] text-white shadow-xs' : 'text-[#4F635E]'
+                }`}
+              >
+                <Radio className="w-3 h-3" />
+                লাইভ মোড (BYO)
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Center Animated Orb + Live Subtitles */}
@@ -154,14 +214,40 @@ export function AgentModeOverlay({
         <KuwaitiGuruAgentOrb
           state={state}
           audioLevel={audioLevel}
-          onPressStart={isTapMode ? undefined : onPressStart}
-          onPressEnd={isTapMode ? undefined : onPressEnd}
-          onPressCancel={isTapMode ? undefined : onPressCancel}
-          onClick={isTapMode ? onTapToggle : undefined}
+          onPressStart={isLive || isTapMode ? undefined : onPressStart}
+          onPressEnd={isLive || isTapMode ? undefined : onPressEnd}
+          onPressCancel={isLive || isTapMode ? undefined : onPressCancel}
+          onClick={isLive ? undefined : isTapMode ? onTapToggle : undefined}
         />
 
-        {/* Live Recording Timer */}
-        {state === 'listening' && (
+        {/* Live Mode Mute + End Controls */}
+        {isLive && errorType !== 'live_timeout' && errorType !== 'missing_key' && (
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleLiveMute}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold border transition cursor-pointer ${
+                liveMuted
+                  ? 'bg-[#FDF7E9] text-[#7C5511] border-[#EEDBB0]'
+                  : 'bg-[#E3F5EE] text-[#0D5B4B] border-[#B5DFD2]'
+              }`}
+            >
+              {liveMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              {liveMuted ? 'আনমিউট করুন' : 'মিউট করুন'}
+            </button>
+            <button
+              type="button"
+              onClick={onEndLive}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold bg-[#FDECEC] text-[#9E2A2B] border border-[#F5C2C2] cursor-pointer"
+            >
+              <PhoneOff className="w-3.5 h-3.5" />
+              শেষ করুন
+            </button>
+          </div>
+        )}
+
+        {/* Live Recording Timer (Cascade) */}
+        {!isLive && state === 'listening' && (
           <div className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-[#2ED8A7]/18 border border-[#2ED8A7]/45 text-[#094438] text-xs font-bold tabular-nums">
             <span className="w-2 h-2 rounded-full bg-[#C84B4B] animate-pulse" />
             {formatDuration(recordingSeconds)} / 0:25
@@ -169,25 +255,29 @@ export function AgentModeOverlay({
         )}
 
         <p className="mt-2 text-sm font-bold tracking-wide text-[#0D5B4B]">
-          {getStatusLabel(state, talkMode)}
+          {getStatusLabel(state, talkMode, agentEngineMode, liveMuted)}
         </p>
 
         {statusHint && !errorMessage && !noticeMessage && !needsMicSetup && (
           <p className="mt-1 text-xs text-[#4F635E]">{statusHint}</p>
         )}
 
-        {/* Optional Latency HUD */}
-        {showLatencyHud && latencyMetrics && (
-          <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#EFEAE0] border border-[#D8D1C2] text-[10px] font-mono text-[#1A2624]">
+        {/* Optional Latency HUD (shows TTFA separately!) */}
+        {showLatencyHud && latencyMetrics && !isLive && (
+          <div className="mt-2 inline-flex flex-wrap justify-center items-center gap-x-2 gap-y-0.5 px-3 py-1 rounded-full bg-[#EFEAE0] border border-[#D8D1C2] text-[10px] font-mono text-[#1A2624]">
             <Gauge className="w-3 h-3 text-[#0D5B4B]" />
             <span>enc {latencyMetrics.encodeMs ?? 0}ms</span>
             <span>llm {latencyMetrics.llmMs ?? 0}ms</span>
+            <strong className="text-[#0D5B4B]">
+              ttfa {latencyMetrics.firstAudioMs ?? latencyMetrics.ttsMs ?? 0}ms
+            </strong>
             <span>tts {latencyMetrics.ttsMs ?? 0}ms</span>
-            <strong className="text-[#0D5B4B]">tot {latencyMetrics.totalMs ?? 0}ms</strong>
+            <span>tot {latencyMetrics.totalMs ?? 0}ms</span>
+            {latencyMetrics.cacheHit && <span className="text-[#1D9A78] font-bold">⚡ক্যাশ</span>}
           </div>
         )}
 
-        {/* One-Time Pre-Permission Gate */}
+        {/* One-Time Pre-Permission Gate (Cascade) */}
         {needsMicSetup && micStatus !== 'denied' && micStatus !== 'unsupported' && (
           <button
             type="button"
@@ -200,7 +290,7 @@ export function AgentModeOverlay({
         )}
 
         {/* Live Transcript Preview */}
-        {liveTranscript && state !== 'listening' && (
+        {liveTranscript && (isLive || state !== 'listening') && (
           <div className="mt-3 w-full rounded-2xl bg-[#0D5B4B]/8 border border-[#0D5B4B]/15 px-4 py-2 text-xs font-semibold text-[#0D5B4B]">
             আপনি বলেছেন: “{liveTranscript}”
           </div>
@@ -210,6 +300,23 @@ export function AgentModeOverlay({
         {noticeMessage && !errorMessage && (
           <div className="mt-3 w-full rounded-2xl bg-[#FDF7E9] border border-[#EEDBB0] px-4 py-2.5 text-xs font-semibold text-[#7C5511]">
             {noticeMessage}
+          </div>
+        )}
+
+        {/* 120s Live Idle Timeout Calm Reconnect */}
+        {errorType === 'live_timeout' && (
+          <div className="mt-3 w-full rounded-2xl bg-[#FDF7E9] border border-[#EEDBB0] px-4 py-3.5 text-xs text-[#7C5511] space-y-2.5">
+            <p className="font-semibold leading-relaxed">
+              {errorMessage || 'সেশন শেষ হয়েছে — আবার চালু করুন।'}
+            </p>
+            <button
+              type="button"
+              onClick={onRestartLive}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0D5B4B] hover:bg-[#094438] text-white font-bold text-xs cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              আবার চালু করুন
+            </button>
           </div>
         )}
 
@@ -224,7 +331,15 @@ export function AgentModeOverlay({
             {onOpenSettings && (
               <button
                 type="button"
-                onClick={() => onOpenSettings(errorType === 'quota_exhausted' ? 'exhausted' : 'manual')}
+                onClick={() =>
+                  onOpenSettings(
+                    errorType === 'quota_exhausted'
+                      ? 'exhausted'
+                      : isLive
+                      ? 'live_requires_key'
+                      : 'manual'
+                  )
+                }
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0D5B4B] hover:bg-[#094438] text-white font-bold text-xs cursor-pointer"
               >
                 <KeyRound className="w-3.5 h-3.5" />
@@ -235,59 +350,62 @@ export function AgentModeOverlay({
         )}
 
         {/* Mic permission denied or API error notice */}
-        {errorMessage && errorType !== 'missing_key' && errorType !== 'quota_exhausted' && (
-          <div className="mt-3 w-full rounded-2xl bg-[#FDECEC] border border-[#F5C2C2] px-4 py-3 text-xs text-[#9E2A2B] space-y-2">
-            <div className="flex items-start justify-center gap-2 text-left">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">{errorMessage}</span>
+        {errorMessage &&
+          errorType !== 'missing_key' &&
+          errorType !== 'quota_exhausted' &&
+          errorType !== 'live_timeout' && (
+            <div className="mt-3 w-full rounded-2xl bg-[#FDECEC] border border-[#F5C2C2] px-4 py-3 text-xs text-[#9E2A2B] space-y-2">
+              <div className="flex items-start justify-center gap-2 text-left">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{errorMessage}</span>
+              </div>
+              <div className="flex items-center justify-center gap-2 pt-0.5">
+                {errorType === 'api' && onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('manual')}
+                    className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#9E2A2B] text-white font-bold text-xs cursor-pointer"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    কী চেক করুন
+                  </button>
+                )}
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={isLive ? onRestartLive : onRetry}
+                    className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-white border border-[#E6B8B8] text-[#9E2A2B] font-bold text-xs cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    আবার চেষ্টা করুন
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="flex items-center justify-center gap-2 pt-0.5">
-              {errorType === 'api' && onOpenSettings && (
-                <button
-                  type="button"
-                  onClick={() => onOpenSettings('manual')}
-                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#9E2A2B] text-white font-bold text-xs cursor-pointer"
-                >
-                  <KeyRound className="w-3 h-3" />
-                  কী চেক করুন
-                </button>
-              )}
-              {onRetry && (
-                <button
-                  type="button"
-                  onClick={onRetry}
-                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-white border border-[#E6B8B8] text-[#9E2A2B] font-bold text-xs cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  আবার চেষ্টা করুন
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+          )}
 
         {/* Live Arabic + Bangla Subtitle Card */}
-        {(arabicSubtitle || banglaSubtitle) && state !== 'listening' && (
+        {(arabicSubtitle || banglaSubtitle) && (isLive || state !== 'listening') && (
           <div className="mt-4 w-full rounded-2xl bg-white/90 border border-[#E6E0D3] px-5 py-4 shadow-sm max-h-[32vh] overflow-y-auto">
             {arabicSubtitle && (
               <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
                 {arabicSubtitle}
               </p>
             )}
-            {(arabicSubtitle || banglaTextForReplay) && (
+            {!isLive && (arabicSubtitle || banglaTextForReplay) && (
               <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
                 {arabicSubtitle && onReplayArabic && (
                   <>
                     <button
                       type="button"
-                      onClick={() => onReplayArabic(arabicPlainSubtitle || arabicSubtitle, false)}
+                      onClick={() => onReplayArabic(arabicSubtitle, false, arabicPlainSubtitle)}
                       className="px-3.5 py-1.5 rounded-full bg-[#0D5B4B] text-white text-xs font-bold hover:bg-[#094438] active:scale-95 transition cursor-pointer"
                     >
                       🔊 আরবি শুনুন
                     </button>
                     <button
                       type="button"
-                      onClick={() => onReplayArabic(arabicPlainSubtitle || arabicSubtitle, true)}
+                      onClick={() => onReplayArabic(arabicSubtitle, true, arabicPlainSubtitle)}
                       className="px-3.5 py-1.5 rounded-full bg-[#F4F0E5] text-[#0D5B4B] border border-[#E5DEC9] text-xs font-bold hover:bg-[#EAE3D2] active:scale-95 transition cursor-pointer"
                     >
                       🐢 ধীরে শুনুন
@@ -310,7 +428,7 @@ export function AgentModeOverlay({
                 {banglaSubtitle}
               </p>
             )}
-            {!hasBanglaTts && banglaSubtitle && (
+            {!isLive && !hasBanglaTts && banglaSubtitle && (
               <p className="mt-2 text-[11px] text-[#7C5511]">
                 (এই ফোনে বাংলা ভয়েস প্যাক ইনস্টল নেই — তাই আরবি ভয়েসে ও বাংলা লেখায় দেখানো হচ্ছে)
               </p>
@@ -319,9 +437,9 @@ export function AgentModeOverlay({
         )}
       </div>
 
-      {/* Bottom Controls: Talk Mode Toggle (Hold | Tap) + Language Focus Pill */}
+      {/* Bottom Controls: Talk Mode Toggle (Hold | Tap, Cascade only) + Language Focus Pill */}
       <div className="w-full max-w-md flex flex-col items-center gap-2 pb-1">
-        {typeof onTalkModeChange === 'function' && (
+        {!isLive && typeof onTalkModeChange === 'function' && (
           <div className="inline-flex bg-[#EFEAE0] p-0.5 rounded-full border border-[#D8D1C2]">
             <button
               type="button"

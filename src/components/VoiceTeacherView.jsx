@@ -31,6 +31,8 @@ import {
   releaseAllMicrophoneResources,
 } from '../lib/voice';
 import { reflectAndUpdateHarness } from '../lib/teacherEngine';
+import { buildAudioCacheKey } from '../lib/audioCache';
+import { createLiveVoiceAdapter } from '../lib/liveVoiceAdapter';
 import { FREE_TURNS_LIMIT } from '../lib/apiClient';
 import {
   generateClientId,
@@ -65,11 +67,15 @@ export default function VoiceTeacherView({
   quotaError = '',
   onQuotaUpdate,
   voiceAdapter = null,
+  speedMode = 'fast',
+  ttsModel = 'gemini-3.8-flash-tts',
+  voiceName = 'Charon',
   spaceId = DEFAULT_SPACE_ID,
   showLatencyHud = false,
   onOpenSettings,
 }) {
   const pack = getLanguagePack(spaceId || profile?.activeSpaceId || DEFAULT_SPACE_ID);
+  const studioTtsModel = pack.voiceConfig?.ttsModel || 'gemini-3.8-flash-tts';
   const lesson = pack.getDayLesson(activeDay);
   const [phraseIdx, setPhraseIdx] = useState(0);
   const [showLessonCard, setShowLessonCard] = useState(false);
@@ -78,6 +84,8 @@ export default function VoiceTeacherView({
   const [sending, setSending] = useState(false);
   const [language, setLanguage] = useState('bn'); // 'ar' | 'bn'
   const [talkMode, setTalkMode] = useState('hold'); // 'hold' (default) | 'tap'
+  const [agentEngineMode, setAgentEngineMode] = useState('cascade'); // 'cascade' (default) | 'live'
+  const [liveMuted, setLiveMuted] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(true);
 
   // Agent Mode Overlay & Native Audio + Gemini Native TTS
@@ -94,7 +102,8 @@ export default function VoiceTeacherView({
   const [arabicPlainSubtitle, setArabicPlainSubtitle] = useState('');
   const [banglaSubtitle, setBanglaSubtitle] = useState('');
   const [banglaTextForReplay, setBanglaTextForReplay] = useState('');
-  const [voiceEngineMode, setVoiceEngineMode] = useState(''); // 'gemini' | 'local' | 'quota' | ''
+  const [voiceEngineMode, setVoiceEngineMode] = useState(''); // 'gemini' | 'local' | 'quota' | 'live' | ''
+  const [voiceEngineReason, setVoiceEngineReason] = useState('');
   const [bnVoiceAvailable, setBnVoiceAvailable] = useState(true);
   const [latencyMetrics, setLatencyMetrics] = useState(null);
 
@@ -106,6 +115,7 @@ export default function VoiceTeacherView({
   const [sessionSavedMsg, setSessionSavedMsg] = useState('');
 
   const recorderRef = useRef(null);
+  const liveAdapterRef = useRef(null);
   const recTimerRef = useRef(null);
   const pressStartedAtRef = useRef(0);
   const holdingRef = useRef(false);
@@ -119,10 +129,12 @@ export default function VoiceTeacherView({
   const reflectingRef = useRef(false);
   const turnsRef = useRef([]);
   const profileRef = useRef(profile);
+  const geminiKeyRef = useRef(geminiKey);
   const chatEndRef = useRef(null);
 
   turnsRef.current = turns;
   profileRef.current = profile;
+  geminiKeyRef.current = geminiKey;
 
   const currentPhrase = lesson.phrases[phraseIdx] || lesson.phrases[0];
   const phraseStatus = progressMap[currentPhrase?.id]?.status || 'new';
@@ -200,8 +212,19 @@ export default function VoiceTeacherView({
     }, 250);
   };
 
+  const stopLiveSession = () => {
+    if (liveAdapterRef.current) {
+      try {
+        liveAdapterRef.current.stop();
+      } catch {}
+      liveAdapterRef.current = null;
+    }
+    setLiveMuted(false);
+  };
+
   // Centralized hard mic release — turns off Android/iOS green mic indicator immediately
   const cancelActiveRecorder = () => {
+    stopLiveSession();
     holdingRef.current = false;
     finishingRef.current = false;
     pressStartedAtRef.current = 0;
@@ -250,11 +273,9 @@ export default function VoiceTeacherView({
     return `${m}:${String(s).padStart(2, '0')}`;
   };
 
-  const getArabicRate = (slow = false) => {
-    if (slow) return 0.58;
-    if (profile?.speechSpeed === 'slow') return 0.74;
-    if (profile?.speechSpeed === 'natural') return 0.94;
-    return 0.84;
+  const handleVoiceModeChange = (nextMode, reason = '') => {
+    setVoiceEngineMode(nextMode);
+    setVoiceEngineReason(reason || '');
   };
 
   const safeUpdateTurnStatus = (turnId, patch) => {
@@ -290,38 +311,90 @@ export default function VoiceTeacherView({
     return progress;
   };
 
-  // Zero-token cached Arabic replay: 1.0x normal / 0.72x slow with pitch preservation!
-  const handleListenArabic = (text, slow = false) => {
-    const clean = String(text || '').trim();
-    if (!clean) return;
+  // Persistent IndexedDB + Studio Voice Arabic replay: ALWAYS passes full arabicHarakat to Gemini 3.8 TTS!
+  // Keeps plain Arabic strictly for legacy browser speechSynthesis fallback. 0.72x slow = 0 extra API calls!
+  const handleListenArabic = (harakatText, slow = false, plainFallback = '') => {
+    const cleanHarakat = String(harakatText || plainFallback || '').trim();
+    const cleanPlain = String(plainFallback || cleanHarakat).replace(/[\u064B-\u065F\u0670]/g, '').trim();
+    if (!cleanHarakat) return;
     unlockAudioPlayback();
+    const cacheKey = buildAudioCacheKey({
+      ttsModel: studioTtsModel,
+      voiceName,
+      arabicOnly: true,
+      text: cleanHarakat,
+    });
+    const canUseApi = Boolean(voiceAdapter && geminiKey);
     playOrGenerateCachedSpeech({
-      cacheKey: `ar:${clean}`,
-      text: clean,
+      cacheKey,
+      text: cleanHarakat,
       playbackRate: slow ? 0.72 : 1.0,
       fallbackLang: pack.voiceConfig?.fallbackTargetLang || 'ar-KW',
-      fallbackText: clean,
-      ttsFn: voiceAdapter && geminiKey
-        ? () => voiceAdapter.synthesize({ text: clean, arabicOnly: true })
+      fallbackText: cleanPlain || cleanHarakat,
+      streamFn: canUseApi
+        ? ({ signal, onChunk }) =>
+            voiceAdapter.synthesizeStream({
+              text: cleanHarakat,
+              arabicOnly: true,
+              voiceName,
+              ttsModel: studioTtsModel,
+              signal,
+              onChunk,
+            })
         : null,
-      onModeChange: setVoiceEngineMode,
+      ttsFn: canUseApi
+        ? ({ signal } = {}) =>
+            voiceAdapter.synthesize({
+              text: cleanHarakat,
+              arabicOnly: true,
+              voiceName,
+              ttsModel: studioTtsModel,
+              signal,
+            })
+        : null,
+      onModeChange: handleVoiceModeChange,
     });
   };
 
   const handleListenBangla = (text) => {
-    const clean = String(text || '').trim();
+    const clean = String(text || '').trim().slice(0, 500);
     if (!clean) return;
     unlockAudioPlayback();
+    const cacheKey = buildAudioCacheKey({
+      ttsModel,
+      voiceName,
+      arabicOnly: false,
+      text: clean,
+    });
+    const canUseApi = Boolean(voiceAdapter && geminiKey);
     playOrGenerateCachedSpeech({
-      cacheKey: `bn:${clean.slice(0, 180)}`,
-      text: clean.slice(0, 500),
+      cacheKey,
+      text: clean,
       playbackRate: 1.0,
       fallbackLang: pack.voiceConfig?.fallbackNativeLang || 'bn-BD',
       fallbackText: clean,
-      ttsFn: voiceAdapter && geminiKey
-        ? () => voiceAdapter.synthesize({ text: clean.slice(0, 500), arabicOnly: false })
+      streamFn: canUseApi
+        ? ({ signal, onChunk }) =>
+            voiceAdapter.synthesizeStream({
+              text: clean,
+              arabicOnly: false,
+              voiceName,
+              ttsModel,
+              signal,
+              onChunk,
+            })
         : null,
-      onModeChange: setVoiceEngineMode,
+      ttsFn: canUseApi
+        ? ({ signal } = {}) =>
+            voiceAdapter.synthesize({
+              text: clean,
+              arabicOnly: false,
+              voiceName,
+              ttsModel,
+              signal,
+            })
+        : null,
+      onModeChange: handleVoiceModeChange,
     });
   };
 
@@ -437,6 +510,7 @@ export default function VoiceTeacherView({
             dayNumber: activeDay,
             phraseId: currentPhrase.id,
             mode,
+            speedMode,
             recentTurns: historyForModel,
           })
         : { ok: false, mode: 'builtin', geminiError: 'VoiceAdapter অনুপস্থিত।' };
@@ -576,14 +650,20 @@ export default function VoiceTeacherView({
       }
 
       if (!autoSpeak) {
-        setLatencyMetrics({ encodeMs, llmMs, ttsMs: 0, totalMs: encodeMs + llmMs });
+        setLatencyMetrics({ encodeMs, llmMs, firstAudioMs: 0, ttsMs: 0, totalMs: encodeMs + llmMs });
         setOrbState('idle');
         safeUpdateTurnStatus(assistantTurnId, { turnStatus: 'delivered' });
         return;
       }
 
-      // 3. Kick off TTS IMMEDIATELY in parallel with background DB writes!
+      // 3. Kick off Streaming TTS IMMEDIATELY in parallel with background DB writes!
       const fullSpoken = (assistantTurn.spokenScript || assistantTurn.banglaText).trim();
+      const cacheKey = buildAudioCacheKey({
+        ttsModel,
+        voiceName,
+        arabicOnly: false,
+        text: fullSpoken,
+      });
       activeAssistantTurnIdRef.current = assistantTurnId;
       setOrbState('speaking');
 
@@ -606,23 +686,48 @@ export default function VoiceTeacherView({
         data.mode === 'gemini' && Boolean(fullSpoken) && (Boolean(geminiKey) || Boolean(data.turnId));
 
       await playOrGenerateCachedSpeech({
-        cacheKey: `bn:${fullSpoken.slice(0, 180)}`,
+        cacheKey,
         text: fullSpoken,
         playbackRate: 1.0,
         fallbackLang: 'tutor',
         fallbackText: assistantTurn.banglaText,
+        streamFn: canSynthesize && voiceAdapter?.synthesizeStream
+          ? ({ signal, onChunk }) =>
+              voiceAdapter.synthesizeStream({
+                text: fullSpoken,
+                turnId: data.turnId || assistantTurnId,
+                arabicOnly: false,
+                voiceName,
+                ttsModel,
+                signal,
+                onChunk,
+              })
+          : null,
         ttsFn: canSynthesize
-          ? () =>
+          ? ({ signal } = {}) =>
               voiceAdapter.synthesize({
                 text: fullSpoken,
                 turnId: data.turnId || assistantTurnId,
                 arabicOnly: false,
+                voiceName,
+                ttsModel,
+                signal,
               })
           : null,
-        onModeChange: setVoiceEngineMode,
-        onMetrics: ({ ttsMs }) => {
-          const totalMs = encodeMs + llmMs + (ttsMs || 0);
-          setLatencyMetrics({ encodeMs, llmMs, ttsMs: ttsMs || 0, totalMs });
+        onModeChange: handleVoiceModeChange,
+        onMetrics: ({ ttsMs, firstAudioMs, cacheHit }) => {
+          setLatencyMetrics((prev) => {
+            const nextTts = ttsMs !== undefined ? ttsMs : prev?.ttsMs ?? 0;
+            const nextFirst = firstAudioMs !== undefined ? firstAudioMs : prev?.firstAudioMs ?? nextTts;
+            return {
+              encodeMs,
+              llmMs,
+              firstAudioMs: nextFirst,
+              ttsMs: nextTts,
+              cacheHit: Boolean(cacheHit),
+              totalMs: encodeMs + llmMs + nextTts,
+            };
+          });
         },
         onEnd: markDelivered,
       });
@@ -755,10 +860,144 @@ export default function VoiceTeacherView({
     }
   };
 
+  const startLiveSession = async () => {
+    const key = String(geminiKeyRef.current || '').trim();
+    if (!key) {
+      stopLiveSession();
+      setAgentEngineMode('cascade');
+      closeAgentMode();
+      onOpenSettings?.('live_requires_key');
+      return;
+    }
+
+    stopAndRecordBargeIn();
+    cancelActiveRecorder();
+    agentCancelledRef.current = false;
+    setAgentNotice('');
+    setAgentError('');
+    setAgentErrorType('');
+    setLiveTranscript('');
+    setBanglaSubtitle('');
+    setArabicSubtitle('');
+    setVoiceEngineMode('live');
+    setVoiceEngineReason('');
+    setLiveMuted(false);
+
+    const persistLivePair = ({ userText, modelText, interrupted = false, heardRatio = 1 }) => {
+      const now = Date.now();
+      const newTurns = [];
+      if (userText) {
+        const uTurn = {
+          id: generateClientId('lu'),
+          spaceId: effectiveSpaceId,
+          role: 'user',
+          dayNumber: activeDay,
+          banglaText: userText.slice(0, 1200),
+          engineMode: 'user',
+          turnStatus: 'delivered',
+          createdAt: now,
+        };
+        newTurns.push(uTurn);
+        saveChatTurn(user.uid, uTurn).catch(() => {});
+      }
+      if (modelText) {
+        const aTurn = {
+          id: generateClientId('la'),
+          spaceId: effectiveSpaceId,
+          role: 'assistant',
+          dayNumber: activeDay,
+          banglaText: modelText.slice(0, 1400),
+          spokenScript: modelText.slice(0, 560),
+          engineMode: 'gemini',
+          turnStatus: interrupted ? 'interrupted' : 'delivered',
+          heardRatio: interrupted ? Math.max(0, Math.min(1, Number(heardRatio) || 0)) : 1,
+          createdAt: now + 1,
+        };
+        newTurns.push(aTurn);
+        saveChatTurn(user.uid, aTurn).catch(() => {});
+      }
+      if (newTurns.length) {
+        setTurns((prev) => [...prev, ...newTurns]);
+        setPracticedCount((c) => c + 1);
+        turnsSinceReflectRef.current += 1;
+        if (turnsSinceReflectRef.current >= 3) {
+          triggerHarnessReflection(3);
+        }
+      }
+    };
+
+    const adapter = createLiveVoiceAdapter({
+      getGeminiKey: () => geminiKeyRef.current,
+      voiceName,
+      spaceId: effectiveSpaceId,
+      profile: profileRef.current,
+      dayLesson: lesson,
+      currentPhrase,
+      onStateChange: (nextState) => {
+        if (!agentCancelledRef.current) setOrbState(nextState);
+      },
+      onTranscript: ({ userText, modelText }) => {
+        if (userText) setLiveTranscript(userText);
+        if (modelText) setBanglaSubtitle(modelText);
+      },
+      onTurnComplete: ({ userText, modelText }) => {
+        persistLivePair({ userText, modelText, interrupted: false, heardRatio: 1 });
+      },
+      onInterrupted: ({ userText, modelText, heardRatio }) => {
+        persistLivePair({ userText, modelText, interrupted: true, heardRatio });
+      },
+      onLevel: (lvl) => setAudioLevel(lvl),
+      onError: (msg, type = 'api') => {
+        setAgentError(msg);
+        setAgentErrorType(type);
+        setOrbState('idle');
+      },
+      onTimeout: (msg) => {
+        setAgentError(msg);
+        setAgentErrorType('live_timeout');
+        setOrbState('idle');
+      },
+    });
+
+    liveAdapterRef.current = adapter;
+    const ok = await adapter.start();
+    if (!ok && liveAdapterRef.current === adapter) {
+      liveAdapterRef.current = null;
+    }
+  };
+
+  const handleAgentEngineModeChange = (nextMode) => {
+    if (nextMode === 'live') {
+      if (!String(geminiKeyRef.current || '').trim()) {
+        closeAgentMode();
+        onOpenSettings?.('live_requires_key');
+        return;
+      }
+      setAgentEngineMode('live');
+      startLiveSession();
+    } else {
+      stopLiveSession();
+      setAgentEngineMode('cascade');
+      setAgentError('');
+      setAgentErrorType('');
+      setVoiceEngineMode('');
+      setVoiceEngineReason('');
+      setOrbState('idle');
+    }
+  };
+
+  const handleToggleLiveMute = () => {
+    const next = !liveMuted;
+    setLiveMuted(next);
+    liveAdapterRef.current?.setMuted(next);
+  };
+
   const closeAgentMode = () => {
     agentCancelledRef.current = true;
     tapRecordingRef.current = false;
     holdingRef.current = false;
+    stopLiveSession();
+    setAgentEngineMode('cascade');
     cancelActiveRecorder();
     stopAndRecordBargeIn();
     setLiveTranscript('');
@@ -1228,13 +1467,13 @@ export default function VoiceTeacherView({
 
             <div className="grid grid-cols-4 gap-1.5">
               <button
-                onClick={() => handleListenArabic(currentPhrase.arabicPlain, false)}
+                onClick={() => handleListenArabic(currentPhrase.arabicHarakat, false, currentPhrase.arabicPlain)}
                 className="py-2 rounded-xl bg-[#0D5B4B] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
               >
                 <Volume2 className="w-3.5 h-3.5" /> শুনুন
               </button>
               <button
-                onClick={() => handleListenArabic(currentPhrase.arabicPlain, true)}
+                onClick={() => handleListenArabic(currentPhrase.arabicHarakat, true, currentPhrase.arabicPlain)}
                 className="py-2 rounded-xl bg-[#F4F0E5] text-[#1A2624] text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
               >
                 <Volume2 className="w-3.5 h-3.5" /> ধীরে
@@ -1324,7 +1563,7 @@ export default function VoiceTeacherView({
                             <button
                               key={wi}
                               type="button"
-                              onClick={() => handleListenArabic(w.arPlain || w.ar, true)}
+                              onClick={() => handleListenArabic(w.ar || w.arPlain, true, w.arPlain)}
                               className="px-2.5 py-1.5 rounded-xl bg-[#FAF9F4] border border-[#E1D9C8] hover:border-[#0D5B4B] text-left transition cursor-pointer"
                             >
                               <span className="font-arabic text-base font-bold text-[#0D5B4B] block leading-snug">
@@ -1340,18 +1579,18 @@ export default function VoiceTeacherView({
                       </div>
                     )}
 
-                    {/* Zero-Token Cached Replay Audio Controls */}
+                    {/* Persistent Cached Replay Audio Controls */}
                     <div className="flex items-center justify-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => handleListenArabic(t.arabicPlain || t.arabicHarakat, false)}
+                        onClick={() => handleListenArabic(t.arabicHarakat, false, t.arabicPlain)}
                         className="px-3 py-1.5 rounded-xl bg-[#0D5B4B] text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <Volume2 className="w-3.5 h-3.5" /> আরবি শুনুন
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleListenArabic(t.arabicPlain || t.arabicHarakat, true)}
+                        onClick={() => handleListenArabic(t.arabicHarakat, true, t.arabicPlain)}
                         className="px-3 py-1.5 rounded-xl bg-[#F4F0E5] text-[#1A2624] text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <Volume2 className="w-3.5 h-3.5" /> ধীরে
@@ -1424,12 +1663,18 @@ export default function VoiceTeacherView({
         </div>
       </div>
 
-      {/* Dedicated Full-Screen Agent Mode Overlay (Zero Mic Leak + Gemini 3.8 Native TTS Charon + Tap/Hold + Latency HUD) */}
+      {/* Dedicated Full-Screen Agent Mode Overlay (Zero Mic Leak + Streaming PCM + Persistent Cache + Optional Live Mode) */}
       <AgentModeOverlay
         isOpen={agentOpen}
         state={orbState}
         language={language}
         onLanguageChange={(nextLang) => setLanguage(nextLang)}
+        agentEngineMode={agentEngineMode}
+        onAgentEngineModeChange={handleAgentEngineModeChange}
+        liveMuted={liveMuted}
+        onToggleLiveMute={handleToggleLiveMute}
+        onRestartLive={startLiveSession}
+        onEndLive={closeAgentMode}
         talkMode={talkMode}
         onTalkModeChange={(nextMode) => {
           if (orbState === 'listening') finishHoldRecording(true);
@@ -1442,8 +1687,10 @@ export default function VoiceTeacherView({
         arabicPlainSubtitle={arabicPlainSubtitle}
         banglaSubtitle={banglaSubtitle}
         banglaTextForReplay={banglaTextForReplay}
-        hasBanglaTts={bnVoiceAvailable || voiceEngineMode === 'gemini'}
+        hasBanglaTts={bnVoiceAvailable || voiceEngineMode === 'gemini' || voiceEngineMode === 'live'}
         voiceEngineMode={voiceEngineMode}
+        voiceEngineReason={voiceEngineReason}
+        ttsModel={ttsModel}
         liveTranscript={liveTranscript}
         noticeMessage={agentNotice}
         errorMessage={agentError}

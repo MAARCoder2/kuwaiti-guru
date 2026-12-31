@@ -1,20 +1,41 @@
 import { getLanguagePack, DEFAULT_SPACE_ID } from '../../src/languagePacks/registry.js';
 
 // December 2026 active models — NO deprecated gemini-2.5-flash / gemini-2.0-flash / gemini-1.5-*
-export const SERVER_CHAT_MODELS = [
+export const SERVER_CHAT_MODELS_FAST = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+];
+
+export const SERVER_CHAT_MODELS_SMART = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
 ];
 
+export const SERVER_CHAT_MODELS = SERVER_CHAT_MODELS_FAST;
+
 export const SERVER_TTS_MODELS = [
-  'gemini-3.8-flash-lite-tts',
   'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
   'gemini-3.1-flash-tts-preview',
 ];
 
 export const DEFAULT_TUTOR_VOICE = 'Charon';
 export const DEFAULT_TTS_STYLE = 'warm, friendly, clear tutor tone';
+
+export function resolveChatModelOrder(speedMode = 'fast') {
+  return speedMode === 'smart' ? SERVER_CHAT_MODELS_SMART : SERVER_CHAT_MODELS_FAST;
+}
+
+export function resolveTtsModelOrder(preferredModel = '') {
+  const clean = String(preferredModel || '').trim();
+  const valid = clean && !/gemini-2\./i.test(clean) && /tts/i.test(clean);
+  if (valid) {
+    return [clean, ...SERVER_TTS_MODELS.filter((m) => m !== clean)];
+  }
+  return SERVER_TTS_MODELS;
+}
 
 function getThinkingConfig(model) {
   const m = String(model || '').toLowerCase();
@@ -191,6 +212,7 @@ export async function callServerGeminiTeacher({
   audioBase64,
   audioMimeType,
   languageFocus = 'bn',
+  speedMode = 'fast',
 }) {
   const t0 = Date.now();
   const contents = buildServerMultiTurnContents(recentTurns, userMessage, {
@@ -199,17 +221,18 @@ export async function callServerGeminiTeacher({
     languageFocus,
   });
 
+  const modelList = resolveChatModelOrder(speedMode);
   let lastStatus = 0;
   let lastError = '';
 
-  for (const model of SERVER_CHAT_MODELS) {
+  for (const model of modelList) {
     const thinkingConfig = getThinkingConfig(model);
     const body = {
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents,
       generationConfig: {
         responseMimeType: 'application/json',
-        maxOutputTokens: 1024,
+        maxOutputTokens: 900,
         ...(thinkingConfig ? { thinkingConfig } : {}),
       },
     };
@@ -287,8 +310,27 @@ export async function callServerGeminiTeacher({
   return { ok: false, status: lastStatus || 502, error: lastError || 'Gemini API failed' };
 }
 
+function buildServerTtsBody({ model, text, voiceName, style, arabicOnly }) {
+  const effectiveStyle = arabicOnly ? 'clear, warm, measured Gulf Arabic pronunciation' : style || DEFAULT_TTS_STYLE;
+  const isGemini38 = /gemini-3\.8/i.test(model);
+  const part = isGemini38 && effectiveStyle
+    ? { text, speechMetadata: { style: String(effectiveStyle).trim().slice(0, 120) } }
+    : { text };
+  return {
+    contents: [{ role: 'user', parts: [part] }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: voiceName || DEFAULT_TUTOR_VOICE },
+        },
+      },
+    },
+  };
+}
+
 /**
- * Gemini 3.8 TTS REST call.
+ * Gemini 3.8 TTS unary REST call (returns complete WAV).
  * CRITICAL: Verbatim text ONLY in parts[0].text; sustained delivery in speechMetadata.style.
  * NO systemInstruction, NO temperature/topP/topK.
  */
@@ -298,21 +340,17 @@ export async function callServerGeminiTts({
   voiceName = DEFAULT_TUTOR_VOICE,
   style = DEFAULT_TTS_STYLE,
   arabicOnly = false,
+  preferredModel = '',
 }) {
   const cleanText = String(text || '').trim().slice(0, 700);
   if (!cleanText) return { ok: false, status: 400, error: 'Missing text' };
   const t0 = Date.now();
-  const effectiveStyle = arabicOnly ? 'clear, warm, measured pronunciation' : style || DEFAULT_TTS_STYLE;
+  const modelList = resolveTtsModelOrder(preferredModel);
 
   let lastStatus = 0;
   let lastError = '';
 
-  for (const model of SERVER_TTS_MODELS) {
-    const isGemini38 = /gemini-3\.8/i.test(model);
-    const part = isGemini38 && effectiveStyle
-      ? { text: cleanText, speechMetadata: { style: String(effectiveStyle).trim().slice(0, 120) } }
-      : { text: cleanText };
-
+  for (const model of modelList) {
     try {
       const resp = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -322,17 +360,9 @@ export async function callServerGeminiTts({
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey,
           },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [part] }],
-            generationConfig: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
-                },
-              },
-            },
-          }),
+          body: JSON.stringify(
+            buildServerTtsBody({ model, text: cleanText, voiceName, style, arabicOnly })
+          ),
         }
       );
 
@@ -361,4 +391,125 @@ export async function callServerGeminiTts({
   }
 
   return { ok: false, status: lastStatus || 502, error: lastError || 'TTS unavailable' };
+}
+
+/**
+ * Gemini 3.8 TTS TRUE STREAMING call via :streamGenerateContent?alt=sse.
+ * Streams headerless raw 24 kHz 16-bit signed LE mono PCM (`audio/l16`) chunks!
+ */
+export async function callServerGeminiTtsStream({
+  apiKey,
+  text,
+  voiceName = DEFAULT_TUTOR_VOICE,
+  style = DEFAULT_TTS_STYLE,
+  arabicOnly = false,
+  preferredModel = '',
+  signal,
+  onChunk,
+}) {
+  const cleanText = String(text || '').trim().slice(0, 700);
+  if (!cleanText) return { ok: false, status: 400, error: 'Missing text' };
+  const t0 = Date.now();
+  const modelList = resolveTtsModelOrder(preferredModel);
+
+  let lastStatus = 0;
+  let lastError = '';
+
+  for (const model of modelList) {
+    if (signal?.aborted) {
+      return { ok: false, status: 499, error: 'Aborted', aborted: true };
+    }
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(
+            buildServerTtsBody({ model, text: cleanText, voiceName, style, arabicOnly })
+          ),
+          signal,
+        }
+      );
+
+      if (!resp.ok || !resp.body) {
+        lastStatus = resp.status;
+        lastError = (await resp.text().catch(() => '')).slice(0, 180);
+        if (resp.status === 429 || resp.status === 401 || resp.status === 403) break;
+        continue;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let chunkCount = 0;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let obj;
+          try {
+            obj = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          const parts = obj?.candidates?.[0]?.content?.parts || [];
+          for (const p of parts) {
+            const b64 = p?.inlineData?.data;
+            if (!b64) continue;
+            chunkCount += 1;
+            onChunk?.({
+              base64: b64,
+              mimeType: p.inlineData.mimeType || 'audio/l16;codec=pcm;rate=24000',
+              model,
+            });
+          }
+        }
+      }
+
+      if (buffer.trim().startsWith('data:')) {
+        const payload = buffer.trim().slice(5).trim();
+        if (payload && payload !== '[DONE]') {
+          try {
+            const obj = JSON.parse(payload);
+            const parts = obj?.candidates?.[0]?.content?.parts || [];
+            for (const p of parts) {
+              if (p?.inlineData?.data) {
+                chunkCount += 1;
+                onChunk?.({
+                  base64: p.inlineData.data,
+                  mimeType: p.inlineData.mimeType || 'audio/l16;codec=pcm;rate=24000',
+                  model,
+                });
+              }
+            }
+          } catch {}
+        }
+      }
+
+      if (chunkCount > 0) {
+        return { ok: true, model, chunkCount, ttsMs: Date.now() - t0 };
+      }
+      lastError = 'No audio chunks streamed';
+    } catch (e) {
+      if (signal?.aborted || e?.name === 'AbortError') {
+        return { ok: false, status: 499, error: 'Aborted', aborted: true };
+      }
+      lastError = e.message || lastError;
+    }
+  }
+
+  return { ok: false, status: lastStatus || 502, error: lastError || 'Streaming TTS unavailable' };
 }

@@ -1,10 +1,26 @@
-// Unified Press-and-Hold MediaRecorder + Zero-Leak Mic Registry + Gemini Native TTS (PCM/WAV)
-// + Mobile-Safe Local speechSynthesis Fallback
+// Unified Press-and-Hold MediaRecorder + Zero-Leak Mic Registry + Gemini Native TTS Streaming (PCM/WAV)
+// + Persistent IndexedDB Audio Cache + Mobile-Safe Local speechSynthesis Fallback
+
+import {
+  unlockPcmAudioContext,
+  createPcmStreamPlayer,
+  base64ToBytes,
+  hasRiffHeader,
+  pcmChunksToWavBuffer,
+} from './pcmStreamPlayer.js';
+import {
+  getCachedAudioUrlSync,
+  getCachedAudioUrlAsync,
+  putCachedAudioBuffer,
+  revokeL1AudioUrls,
+} from './audioCache.js';
 
 let activeSpeechToken = 0;
 let activeWatchdogTimer = null;
 let cachedVoices = [];
 let voicesListenerAttached = false;
+let activeStreamPlayer = null;
+let activeStreamAbort = null;
 
 // ---------- Centralized Global Microphone Leak Prevention ----------
 const activeMicStreams = new Set();
@@ -12,6 +28,7 @@ const activeAudioContexts = new Set();
 const activeRecorders = new Set();
 const activeRafIds = new Set();
 const activeMaxTimers = new Set();
+const externalMicCleanups = new Set();
 
 function registerStream(stream) {
   if (stream) activeMicStreams.add(stream);
@@ -22,11 +39,32 @@ function unregisterStream(stream) {
 }
 
 /**
+ * Allows external adapters (such as Live Mode WebSocket/AudioWorklet) to register
+ * hardware teardown callbacks so releaseAllMicrophoneResources() kills EVERY mic instantly.
+ */
+export function registerExternalMicResource(cleanupFn) {
+  if (typeof cleanupFn !== 'function') return () => {};
+  externalMicCleanups.add(cleanupFn);
+  return () => externalMicCleanups.delete(cleanupFn);
+}
+
+export function unregisterExternalMicResource(cleanupFn) {
+  if (cleanupFn) externalMicCleanups.delete(cleanupFn);
+}
+
+/**
  * Guarantees Android/iOS/Desktop microphone hardware indicator turns OFF immediately.
  * Safe to call repeatedly from pointerup, pointercancel, lostpointercapture,
  * closeAgentMode, visibilitychange, pagehide, beforeunload, and React unmount.
  */
 export function releaseAllMicrophoneResources() {
+  for (const cleanup of Array.from(externalMicCleanups)) {
+    try {
+      cleanup();
+    } catch {}
+  }
+  externalMicCleanups.clear();
+
   for (const timer of activeMaxTimers) {
     try {
       clearTimeout(timer);
@@ -78,14 +116,15 @@ export function getActiveMicResourceCount() {
     activeAudioContexts.size +
     activeRecorders.size +
     activeRafIds.size +
-    activeMaxTimers.size
+    activeMaxTimers.size +
+    externalMicCleanups.size
   );
 }
 
 // ---------- Single Reusable HTMLAudioElement + In-Memory WAV Cache ----------
 let sharedAudioEl = null;
 let audioUnlocked = false;
-const audioUrlCache = new Map(); // key -> objectUrl
+const audioUrlCache = new Map(); // legacy fallback map key -> objectUrl
 const MAX_CACHE_ENTRIES = 60;
 
 // Tiny 44-byte + 2-byte silent WAV for synchronous autoplay unlock on Opera Mobile / Chrome Android / iOS
@@ -108,10 +147,11 @@ function getSharedAudio() {
 
 /**
  * Call synchronously inside user gesture (onPointerUp / tap) so Opera Mobile, Chrome Android,
- * and iOS Safari allow async Gemini Native TTS playback right after API response arrives.
+ * and iOS Safari allow async Gemini Native TTS (streaming PCM + unary WAV) right after API response arrives.
  */
 export function unlockAudioPlayback() {
   unlockSpeechSynthesis();
+  unlockPcmAudioContext();
   const audio = getSharedAudio();
   if (!audio || audioUnlocked) return;
   try {
@@ -253,6 +293,7 @@ export function setCachedAudioUrl(key, url) {
 }
 
 export function revokeAllCachedAudioUrls() {
+  revokeL1AudioUrls();
   const uniqueUrls = new Set(audioUrlCache.values());
   audioUrlCache.clear();
   for (const url of uniqueUrls) {
@@ -601,6 +642,15 @@ export function speakTutorTurn({ banglaText, arabicPlain, arabicRate = 0.82, onS
 }
 
 export function getActiveAudioPlaybackProgress() {
+  if (activeStreamPlayer) {
+    const p = activeStreamPlayer.getProgress();
+    return {
+      currentTime: p.playedSeconds || 0,
+      duration: p.totalScheduledSeconds || 0,
+      ratio: p.ratio || 0,
+      isPlaying: Boolean(p.wasPlaying),
+    };
+  }
   if (!sharedAudioEl) {
     return { currentTime: 0, duration: 0, ratio: 0, isPlaying: false };
   }
@@ -643,14 +693,40 @@ export function playAckChime() {
 
 let sharedPlaySeq = 0;
 
+export function formatTtsFallbackReason(ttsRes) {
+  if (!ttsRes) return 'AI ভয়েস অনুপলব্ধ';
+  const status = Number(ttsRes.status) || 0;
+  const err = String(ttsRes.error || '').toLowerCase();
+  if (status === 429 || err.includes('quota') || err.includes('429')) return '429 কোটা লিমিট';
+  if (status === 403 || err.includes('ticket')) return 'টিকেট মেয়াদ শেষ';
+  if (status === 401) return 'API কী ত্রুটি';
+  if (err.includes('network') || err.includes('fetch') || err.includes('offline')) return 'অফলাইন';
+  return 'মডেল এরর';
+}
+
+function pcmOrWavBase64ToArrayBuffer(base64, mimeType = 'audio/L16;codec=pcm;rate=24000') {
+  const bytes = base64ToBytes(base64);
+  const lowerMime = String(mimeType || '').toLowerCase();
+  if (lowerMime.includes('wav') || hasRiffHeader(bytes)) {
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+  const rate = parseSampleRateFromMime(mimeType, 24000);
+  return pcmChunksToWavBuffer([bytes], rate);
+}
+
 /**
- * Shared cached Gemini Native TTS player used by both VoiceTeacherView and RevisionView.
- * Guarantees 0 extra API calls on replay / 0.72x slow replay and graceful fallback on 429/offline.
+ * Shared persistent-cached Gemini Native TTS player used by VoiceTeacherView, AgentModeOverlay & RevisionView.
+ * Priority:
+ *  1. L1 memory + L2 IndexedDB persistent cache (<50ms, 0 API calls across reloads!)
+ *  2. True streaming PCM via streamFn -> Web Audio gapless playback (minimal TTFA!) + saves WAV to IndexedDB
+ *  3. Unary WAV fallback via ttsFn -> saves WAV to IndexedDB
+ *  4. Local browser speechSynthesis fallback WITH explicit human-readable reason (never silent!)
  */
 export async function playOrGenerateCachedSpeech({
   cacheKey,
   text,
-  ttsFn,
+  streamFn = null,
+  ttsFn = null,
   playbackRate = 1.0,
   fallbackLang = 'ar-KW',
   fallbackText = '',
@@ -660,16 +736,28 @@ export async function playOrGenerateCachedSpeech({
   onMetrics,
 } = {}) {
   const reqId = (sharedPlaySeq += 1);
-  const existingUrl = getCachedAudioUrl(cacheKey);
-  if (existingUrl) {
-    onModeChange?.('gemini');
-    onMetrics?.({ ttsMs: 0, cacheHit: true });
-    const ok = playAudioUrl(existingUrl, {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  // 1. Check L1 memory (0ms) + L2 IndexedDB persistent cache (~5-25ms across reloads)
+  const cachedUrl =
+    getCachedAudioUrlSync(cacheKey) ||
+    getCachedAudioUrl(cacheKey) ||
+    (await getCachedAudioUrlAsync(cacheKey));
+
+  if (sharedPlaySeq !== reqId) {
+    return { ok: false, cancelled: true };
+  }
+
+  if (cachedUrl) {
+    onModeChange?.('gemini', '');
+    const hitMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    onMetrics?.({ ttsMs: 0, firstAudioMs: hitMs, cacheHit: true, streaming: false });
+    const ok = playAudioUrl(cachedUrl, {
       playbackRate,
       onStart,
       onEnd,
       onError: () => {
-        onModeChange?.('local');
+        onModeChange?.('local', 'ক্যাশ প্লেব্যাক এরর');
         speakText(fallbackText || text, {
           lang: fallbackLang,
           rate: playbackRate < 0.9 ? 0.58 : 0.84,
@@ -677,51 +765,161 @@ export async function playOrGenerateCachedSpeech({
         });
       },
     });
-    if (ok) return { ok: true, cacheHit: true, mode: 'gemini' };
+    if (ok) return { ok: true, cacheHit: true, mode: 'gemini', firstAudioMs: hitMs };
   }
 
-  if (typeof ttsFn === 'function') {
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const ttsRes = await ttsFn();
-    const ttsMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-    onMetrics?.({ ttsMs, cacheHit: false });
+  // 2. True Streaming PCM Playback (kills "download-then-play" delay!)
+  let lastTtsRes = null;
+  if (typeof streamFn === 'function') {
+    stopSpeaking();
+    const token = activeSpeechToken;
+    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeStreamAbort = abortCtrl;
+    let firstAudioMs = 0;
+    let endFired = false;
+    let streamPlayer = null;
 
-    if (sharedPlaySeq !== reqId) {
+    const handleStreamEnd = () => {
+      if (activeStreamPlayer === streamPlayer) activeStreamPlayer = null;
+      if (activeStreamAbort === abortCtrl) activeStreamAbort = null;
+      if (!endFired) {
+        endFired = true;
+        if (token === activeSpeechToken && onEnd) onEnd();
+      }
+    };
+
+    streamPlayer = createPcmStreamPlayer({
+      sampleRate: 24000,
+      jitterBufferSec: 0.2,
+      playbackRate,
+      onFirstAudio: ({ firstAudioWallMs }) => {
+        if (firstAudioMs === 0) {
+          firstAudioMs = Math.max(1, Math.round(firstAudioWallMs - t0));
+          onModeChange?.('gemini', '');
+          onStart?.();
+          onMetrics?.({ firstAudioMs, cacheHit: false, streaming: true });
+        }
+      },
+      onEnd: handleStreamEnd,
+    });
+
+    if (streamPlayer.hasAudioContext()) {
+      activeStreamPlayer = streamPlayer;
+      const streamRes = await streamFn({
+        signal: abortCtrl?.signal,
+        onChunk: ({ base64, mimeType }) => {
+          if (sharedPlaySeq !== reqId || token !== activeSpeechToken) return;
+          streamPlayer.enqueuePcm(base64, mimeType);
+        },
+      });
+      lastTtsRes = streamRes;
+
+      if (sharedPlaySeq !== reqId || token !== activeSpeechToken || streamRes?.aborted) {
+        if (activeStreamPlayer === streamPlayer) {
+          streamPlayer.stopAndFlush();
+          activeStreamPlayer = null;
+        }
+        if (activeStreamAbort === abortCtrl) activeStreamAbort = null;
+        return { ok: false, cancelled: true };
+      }
+
+      if (streamRes?.ok && streamPlayer.getTotalChunks() > 0) {
+        streamPlayer.finish();
+        const totalTtsMs = Math.round(
+          streamRes.ttsMs || ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+        );
+        onMetrics?.({
+          ttsMs: totalTtsMs,
+          firstAudioMs: firstAudioMs || totalTtsMs,
+          cacheHit: false,
+          streaming: true,
+          model: streamRes.model || '',
+        });
+        // Wrap accumulated PCM into RIFF/WAVE and persist in IndexedDB asynchronously
+        try {
+          const wavBuf = streamPlayer.getAccumulatedWavBuffer();
+          if (wavBuf && cacheKey) {
+            putCachedAudioBuffer(cacheKey, wavBuf, 'audio/wav').catch(() => {});
+          }
+        } catch {}
+        return {
+          ok: true,
+          cacheHit: false,
+          streaming: true,
+          mode: 'gemini',
+          ttsMs: totalTtsMs,
+          firstAudioMs: firstAudioMs || totalTtsMs,
+        };
+      }
+
+      // Stream returned no audio -> flush & fall through to unary WAV fallback!
+      if (activeStreamPlayer === streamPlayer) {
+        streamPlayer.stopAndFlush();
+        activeStreamPlayer = null;
+      }
+      if (activeStreamAbort === abortCtrl) activeStreamAbort = null;
+    } else {
+      streamPlayer.stopAndFlush();
+    }
+  }
+
+  // 3. Unary WAV Fallback (persisted to IndexedDB so replays cost 0ms!)
+  if (typeof ttsFn === 'function') {
+    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeStreamAbort = abortCtrl;
+    const unaryT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const ttsRes = await ttsFn({ signal: abortCtrl?.signal });
+    if (activeStreamAbort === abortCtrl) activeStreamAbort = null;
+    lastTtsRes = ttsRes;
+
+    const ttsMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - unaryT0);
+    onMetrics?.({ ttsMs, firstAudioMs: ttsMs, cacheHit: false, streaming: false });
+
+    if (sharedPlaySeq !== reqId || ttsRes?.aborted) {
       if (onEnd) onEnd();
       return { ok: false, cancelled: true };
     }
 
     if (ttsRes?.ok && ttsRes.base64) {
       try {
-        const wavUrl = pcmOrWavBase64ToUrl(ttsRes.base64, ttsRes.mimeType);
-        setCachedAudioUrl(cacheKey, wavUrl);
-        onModeChange?.('gemini');
-        playAudioUrl(wavUrl, {
-          playbackRate,
-          onStart,
-          onEnd,
-          onError: () => {
-            onModeChange?.('local');
-            speakText(fallbackText || text, {
-              lang: fallbackLang,
-              rate: playbackRate < 0.9 ? 0.58 : 0.84,
-              onEnd,
-            });
-          },
-        });
-        return { ok: true, cacheHit: false, mode: 'gemini', ttsMs };
+        const wavBuf = pcmOrWavBase64ToArrayBuffer(ttsRes.base64, ttsRes.mimeType);
+        const wavUrl = wavBuf
+          ? await putCachedAudioBuffer(cacheKey, wavBuf, 'audio/wav')
+          : pcmOrWavBase64ToUrl(ttsRes.base64, ttsRes.mimeType);
+        if (wavUrl) {
+          if (!wavBuf && cacheKey) setCachedAudioUrl(cacheKey, wavUrl);
+          onModeChange?.('gemini', '');
+          playAudioUrl(wavUrl, {
+            playbackRate,
+            onStart,
+            onEnd,
+            onError: () => {
+              onModeChange?.('local', 'অডিও প্লেব্যাক এরর');
+              speakText(fallbackText || text, {
+                lang: fallbackLang,
+                rate: playbackRate < 0.9 ? 0.58 : 0.84,
+                onEnd,
+              });
+            },
+          });
+          return { ok: true, cacheHit: false, streaming: false, mode: 'gemini', ttsMs, firstAudioMs: ttsMs };
+        }
       } catch {}
-    } else if (ttsRes) {
-      onModeChange?.(ttsRes.status === 429 ? 'quota' : 'local');
     }
-  } else {
-    onModeChange?.('local');
   }
 
   if (sharedPlaySeq !== reqId) {
     if (onEnd) onEnd();
     return { ok: false, cancelled: true };
   }
+
+  // 4. Local speechSynthesis fallback WITH explicit visible reason
+  const fallbackReason =
+    typeof ttsFn === 'function' || typeof streamFn === 'function'
+      ? formatTtsFallbackReason(lastTtsRes)
+      : 'AI কী নেই';
+  const fallbackMode = lastTtsRes?.status === 429 ? 'quota' : 'local';
+  onModeChange?.(fallbackMode, fallbackReason);
 
   if (fallbackLang === 'tutor') {
     speakTutorTurn({
@@ -738,19 +936,45 @@ export async function playOrGenerateCachedSpeech({
       onEnd,
     });
   }
-  return { ok: false, fallback: true, mode: 'local' };
+  return { ok: false, fallback: true, mode: fallbackMode, reason: fallbackReason };
 }
 
 export function cancelPendingSpeechRequests() {
   sharedPlaySeq += 1;
+  if (activeStreamAbort) {
+    try {
+      activeStreamAbort.abort();
+    } catch {}
+    activeStreamAbort = null;
+  }
 }
 
 export function stopSpeaking() {
-  const progress = getActiveAudioPlaybackProgress();
+  if (activeStreamAbort) {
+    try {
+      activeStreamAbort.abort();
+    } catch {}
+    activeStreamAbort = null;
+  }
+
+  let progress = { currentTime: 0, duration: 0, ratio: 0, isPlaying: false, playedSeconds: 0, totalScheduledSeconds: 0 };
+  let streamWasPlaying = false;
+  if (activeStreamPlayer) {
+    const sp = activeStreamPlayer;
+    activeStreamPlayer = null;
+    try {
+      const p = sp.stopAndFlush();
+      streamWasPlaying = Boolean(p.wasPlaying);
+      progress = { ...progress, ...p };
+    } catch {}
+  } else {
+    progress = { ...progress, ...getActiveAudioPlaybackProgress() };
+  }
+
   const speechActive =
     typeof window !== 'undefined' &&
     Boolean(window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending));
-  const wasPlaying = progress.isPlaying || speechActive;
+  const wasPlaying = streamWasPlaying || progress.isPlaying || speechActive;
 
   clearWatchdog();
   activeSpeechToken += 1;

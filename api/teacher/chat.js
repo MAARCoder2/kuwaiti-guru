@@ -4,6 +4,8 @@ import {
   isQuotaStoreConfigured,
   getQuotaStatus,
   chargeTurnAtomically,
+  acquireInflightGuard,
+  releaseInflightGuard,
 } from '../_lib/quota.js';
 import { buildServerSystemPrompt, callServerGeminiTeacher } from '../_lib/gemini.js';
 
@@ -28,6 +30,7 @@ export default async function handler(req, res) {
     audioBase64 = '',
     audioMimeType = 'audio/webm',
     languageFocus = 'bn',
+    speedMode = 'fast',
     dayNumber = 1,
     phraseId = '',
     mode = 'voice_lesson',
@@ -55,15 +58,17 @@ export default async function handler(req, res) {
     return res.status(503).json({ error: 'SERVER_KEY_NOT_CONFIGURED' });
   }
 
-  // Enforce 30 lifetime free turns ONLY when using the server's GEMINI_API_KEY
-  if (useServerKey) {
-    if (!isQuotaStoreConfigured()) {
-      return res.status(503).json({
-        error: 'QUOTA_STORE_NOT_CONFIGURED',
-        message: 'Upstash Redis environment variables are required for server quota enforcement.',
-      });
-    }
-    try {
+  let inflightAcquired = false;
+
+  try {
+    // Enforce 30 lifetime free turns ONLY when using the server's GEMINI_API_KEY
+    if (useServerKey) {
+      if (!isQuotaStoreConfigured()) {
+        return res.status(503).json({
+          error: 'QUOTA_STORE_NOT_CONFIGURED',
+          message: 'Upstash Redis environment variables are required for server quota enforcement.',
+        });
+      }
       const currentQuota = await getQuotaStatus(user.uid);
       if (currentQuota.freeTurnsUsed >= FREE_TURNS_LIMIT) {
         return res.status(402).json({
@@ -73,44 +78,51 @@ export default async function handler(req, res) {
           remaining: 0,
         });
       }
-    } catch (err) {
-      return res.status(503).json({ error: err.message || 'Quota check failed' });
+      // Concurrent 29/30 race guard: serialize requests near the lifetime cap
+      if (currentQuota.freeTurnsUsed >= FREE_TURNS_LIMIT - 2) {
+        inflightAcquired = await acquireInflightGuard(user.uid, 20);
+        if (!inflightAcquired) {
+          return res.status(429).json({
+            error: 'TURN_IN_FLIGHT',
+            message: 'আগের উত্তরটি এখনো তৈরি হচ্ছে—একটু অপেক্ষা করুন।',
+          });
+        }
+      }
     }
-  }
 
-  const systemPrompt = buildServerSystemPrompt({
-    spaceId,
-    profileSnapshot,
-    progressSummary,
-    dayNumber,
-    phraseId,
-    mode,
-  });
-
-  const aiResult = await callServerGeminiTeacher({
-    apiKey,
-    systemPrompt,
-    recentTurns,
-    userMessage: cleanMessage,
-    audioBase64: cleanAudio,
-    audioMimeType,
-    languageFocus,
-  });
-
-  // NEVER decrement free turns on 429, invalid API key, empty output, or server error!
-  if (!aiResult.ok || !aiResult.banglaReply) {
-    const status = aiResult.status === 429 ? 429 : aiResult.status === 401 || aiResult.status === 403 ? 401 : 502;
-    return res.status(status).json({
-      ok: false,
-      error: aiResult.error || 'AI_TEACHER_ERROR',
+    const systemPrompt = buildServerSystemPrompt({
+      spaceId,
+      profileSnapshot,
+      progressSummary,
+      dayNumber,
+      phraseId,
+      mode,
     });
-  }
 
-  const safeTurnId = String(turnId || `t_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);
-  let quota = null;
+    const aiResult = await callServerGeminiTeacher({
+      apiKey,
+      systemPrompt,
+      recentTurns,
+      userMessage: cleanMessage,
+      audioBase64: cleanAudio,
+      audioMimeType,
+      languageFocus,
+      speedMode: speedMode === 'smart' ? 'smart' : 'fast',
+    });
 
-  if (useServerKey) {
-    try {
+    // NEVER decrement free turns on 429, invalid API key, empty output, or server error!
+    if (!aiResult.ok || !aiResult.banglaReply) {
+      const status = aiResult.status === 429 ? 429 : aiResult.status === 401 || aiResult.status === 403 ? 401 : 502;
+      return res.status(status).json({
+        ok: false,
+        error: aiResult.error || 'AI_TEACHER_ERROR',
+      });
+    }
+
+    const safeTurnId = String(turnId || `t_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);
+    let quota = null;
+
+    if (useServerKey) {
       const chargeRes = await chargeTurnAtomically(user.uid, safeTurnId);
       if (chargeRes.exhausted) {
         return res.status(402).json({
@@ -125,14 +137,18 @@ export default async function handler(req, res) {
         freeTurnsUsed: chargeRes.freeTurnsUsed,
         remaining: chargeRes.remaining,
       };
-    } catch (err) {
-      return res.status(503).json({ error: err.message || 'Quota charge failed' });
+    }
+
+    return res.status(200).json({
+      ...aiResult,
+      turnId: safeTurnId,
+      ...(quota ? { quota } : {}),
+    });
+  } catch (err) {
+    return res.status(503).json({ error: err.message || 'Quota check failed' });
+  } finally {
+    if (inflightAcquired) {
+      await releaseInflightGuard(user.uid);
     }
   }
-
-  return res.status(200).json({
-    ...aiResult,
-    turnId: safeTurnId,
-    ...(quota ? { quota } : {}),
-  });
 }

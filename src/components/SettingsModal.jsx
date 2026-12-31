@@ -16,13 +16,20 @@ import {
   ClipboardPaste,
   ShieldCheck,
   Gauge,
+  Volume2,
+  Zap,
+  Database,
+  Radio,
 } from 'lucide-react';
-import { testGeminiKey } from '../lib/teacherEngine';
+import { testGeminiKey, DEFAULT_STUDIO_TTS_MODEL, DEFAULT_FAST_TTS_MODEL } from '../lib/teacherEngine';
 import { FREE_TURNS_LIMIT } from '../lib/apiClient';
+import { GEMINI_TUTOR_VOICES, BN_AR_KW_PACK } from '../languagePacks/bn_ar_kw';
+import { getAudioCacheStats, clearPersistentAudioCache, buildAudioCacheKey } from '../lib/audioCache';
+import { playOrGenerateCachedSpeech, unlockAudioPlayback } from '../lib/voice';
 
 /**
  * Unified 2-View Modal:
- *  - View 1 ('setup'): Key Setup / 30-Turn Exhausted Popup (with masked input, show/hide, 1-tap Paste, Test, Save, offline escape)
+ *  - View 1 ('setup'): Key Setup / Exhausted Popup / Live Key Notice + Speed, Voice Quality, Voice Selector, Audio Cache
  *  - View 2 ('guide'): 4-Step In-App Bangla Guidebook linking straight to Google AI Studio
  */
 export default function SettingsModal({
@@ -30,9 +37,16 @@ export default function SettingsModal({
   quota = null,
   quotaError = '',
   onRefreshQuota,
-  reason = 'manual', // 'manual' | 'exhausted'
+  reason = 'manual', // 'manual' | 'exhausted' | 'live_requires_key'
   showLatencyHud = false,
   onToggleLatencyHud,
+  speedMode = 'fast',
+  onChangeSpeedMode,
+  ttsModel = DEFAULT_STUDIO_TTS_MODEL,
+  onChangeTtsModel,
+  voiceName = 'Charon',
+  onChangeVoiceName,
+  voiceAdapter = null,
   onSave,
   onClose,
 }) {
@@ -43,10 +57,14 @@ export default function SettingsModal({
   const [testResult, setTestResult] = useState(null); // { ok: boolean, model?: string, error?: string }
   const [pasteNotice, setPasteNotice] = useState('');
   const [saved, setSaved] = useState(false);
+  const [cacheStats, setCacheStats] = useState({ count: 0, bytes: 0 });
+  const [clearingCache, setClearingCache] = useState(false);
+  const [playingSample, setPlayingSample] = useState(false);
   const inputRef = useRef(null);
 
   const isExhausted =
     reason === 'exhausted' || (quota && Number(quota.remaining) <= 0 && !geminiKey);
+  const isLiveRequiresKey = reason === 'live_requires_key' && !geminiKey;
   const limit = Number(quota?.freeTurnsLimit) || FREE_TURNS_LIMIT;
   const used = Math.min(limit, Math.max(0, Number(quota?.freeTurnsUsed) || (isExhausted ? limit : 0)));
   const remaining = Math.max(0, limit - used);
@@ -56,9 +74,66 @@ export default function SettingsModal({
   useEffect(() => {
     if (view === 'setup') {
       const t = setTimeout(() => inputRef.current?.focus(), 60);
+      getAudioCacheStats()
+        .then((stats) => setCacheStats(stats || { count: 0, bytes: 0 }))
+        .catch(() => {});
       return () => clearTimeout(t);
     }
   }, [view]);
+
+  const handlePlaySample = async () => {
+    const sample = BN_AR_KW_PACK.voiceConfig?.samplePhrase || 'আসসালামু আলাইকুম! <short pause> شْلُونَكْ؟';
+    unlockAudioPlayback();
+    setPlayingSample(true);
+    const cacheKey = buildAudioCacheKey({
+      ttsModel,
+      voiceName,
+      arabicOnly: false,
+      text: sample,
+    });
+    const canUseApi = Boolean(voiceAdapter && (geminiKey || val.trim()));
+    await playOrGenerateCachedSpeech({
+      cacheKey,
+      text: sample,
+      playbackRate: 1.0,
+      fallbackLang: 'tutor',
+      fallbackText: 'আসসালামু আলাইকুম! কেমন আছেন?',
+      streamFn:
+        canUseApi && voiceAdapter?.synthesizeStream
+          ? ({ signal, onChunk }) =>
+              voiceAdapter.synthesizeStream({
+                text: sample,
+                voiceName,
+                ttsModel,
+                arabicOnly: false,
+                signal,
+                onChunk,
+              })
+          : null,
+      ttsFn:
+        canUseApi && voiceAdapter?.synthesize
+          ? ({ signal } = {}) =>
+              voiceAdapter.synthesize({
+                text: sample,
+                voiceName,
+                ttsModel,
+                arabicOnly: false,
+                signal,
+              })
+          : null,
+      onEnd: () => {
+        setPlayingSample(false);
+        getAudioCacheStats().then(setCacheStats).catch(() => {});
+      },
+    });
+  };
+
+  const handleClearCache = async () => {
+    setClearingCache(true);
+    await clearPersistentAudioCache();
+    setCacheStats({ count: 0, bytes: 0 });
+    setClearingCache(false);
+  };
 
   const handlePaste = async () => {
     setPasteNotice('');
@@ -118,7 +193,7 @@ export default function SettingsModal({
       aria-modal="true"
       aria-label={view === 'guide' ? 'ফ্রি API কী গাইডবুক' : 'Google Gemini AI সেটিংস'}
     >
-      <div className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-xl border border-[#E6E0D3] space-y-4 my-auto">
+      <div className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-xl border border-[#E6E0D3] space-y-4 my-auto max-h-[92vh] overflow-y-auto">
         {view === 'setup' ? (
           <>
             {/* Header */}
@@ -126,20 +201,24 @@ export default function SettingsModal({
               <div className="flex items-start gap-2.5">
                 <div
                   className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                    isExhausted ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]' : 'bg-[#E3F5EE] text-[#0D5B4B]'
+                    isExhausted || isLiveRequiresKey
+                      ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
+                      : 'bg-[#E3F5EE] text-[#0D5B4B]'
                   }`}
                 >
-                  <KeyRound className="w-4.5 h-4.5" />
+                  {isLiveRequiresKey ? <Radio className="w-4.5 h-4.5" /> : <KeyRound className="w-4.5 h-4.5" />}
                 </div>
                 <div>
                   <h3 className="text-base sm:text-lg font-bold text-[#1A2624] leading-snug">
                     {isExhausted
                       ? 'দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে'
+                      : isLiveRequiresKey
+                      ? 'রিয়েল-টাইম লাইভ মোড (BYO কী)'
                       : 'Google Gemini AI সেটিংস'}
                   </h3>
-                  {!isExhausted && (
+                  {!isExhausted && !isLiveRequiresKey && (
                     <p className="text-xs text-[#4F635E] mt-0.5">
-                      আনলিমিটেড ফ্রি ভয়েস প্র্যাকটিসের জন্য নিজের Google AI Studio কী যোগ করুন
+                      ভয়েস কোয়ালিটি, গতি ও আনলিমিটেড প্র্যাকটিসের জন্য নিজের কী সেট করুন
                     </p>
                   )}
                 </div>
@@ -153,6 +232,12 @@ export default function SettingsModal({
                 <X className="w-4 h-4 text-[#4F635E]" />
               </button>
             </div>
+
+            {isLiveRequiresKey && (
+              <div className="rounded-2xl px-3.5 py-2.5 border border-[#EEDBB0] bg-[#FDF7E9] text-[#7C5511] text-xs leading-relaxed">
+                রিয়েল-টাইম লাইভ মোড চালাতে আপনার ফ্রি Google AI Studio API কী যোগ করুন (ফ্রি টিয়ারে দৈনিক ২০টি লাইভ সেশন / ৫ RPM)।
+              </div>
+            )}
 
             {/* Active Mode & Server Free-Trial Quota Strip (ALWAYS visible!) */}
             {geminiKey && (
@@ -308,6 +393,128 @@ export default function SettingsModal({
             <div className="flex items-start gap-2 text-[11px] text-[#4F635E] bg-[#FAF9F4] rounded-xl px-3 py-2 border border-[#EFEAE0]">
               <ShieldCheck className="w-4 h-4 text-[#0D5B4B] shrink-0 mt-0.5" />
               <span>আপনার কী শুধু আপনার ব্রাউজারেই থাকবে—অন্য কেউ দেখতে পারবে না।</span>
+            </div>
+
+            {/* Speed Mode + Voice Quality + Voice Selector + Audio Cache */}
+            <div className="space-y-3 rounded-2xl p-3.5 bg-[#FAF9F4] border border-[#E6E0D3]">
+              {/* Speed Mode */}
+              {typeof onChangeSpeedMode === 'function' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#1A2624]">
+                    <Zap className="w-3.5 h-3.5 text-[#C58B2A]" />
+                    উত্তরের গতি (Speed Mode)
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onChangeSpeedMode('fast')}
+                      className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+                        speedMode === 'fast'
+                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                          : 'bg-white text-[#4F635E] border-[#D8D1C2]'
+                      }`}
+                    >
+                      সর্বোচ্চ গতি (Fast)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeSpeedMode('smart')}
+                      className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+                        speedMode === 'smart'
+                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                          : 'bg-white text-[#4F635E] border-[#D8D1C2]'
+                      }`}
+                    >
+                      স্মার্ট (3.8 Flash)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* TTS Voice Quality */}
+              {typeof onChangeTtsModel === 'function' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#1A2624]">
+                    <Volume2 className="w-3.5 h-3.5 text-[#0D5B4B]" />
+                    ভয়েস কোয়ালিটি
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onChangeTtsModel(DEFAULT_STUDIO_TTS_MODEL)}
+                      className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+                        ttsModel === DEFAULT_STUDIO_TTS_MODEL
+                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                          : 'bg-white text-[#4F635E] border-[#D8D1C2]'
+                      }`}
+                    >
+                      স্টুডিও কণ্ঠ (সুন্দর)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeTtsModel(DEFAULT_FAST_TTS_MODEL)}
+                      className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+                        ttsModel === DEFAULT_FAST_TTS_MODEL
+                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                          : 'bg-white text-[#4F635E] border-[#D8D1C2]'
+                      }`}
+                    >
+                      দ্রুত কণ্ঠ (ফাস্ট)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Voice Selector + 1-Tap Sample */}
+              {typeof onChangeVoiceName === 'function' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="voice-selector" className="text-xs font-bold text-[#1A2624]">
+                      শিক্ষকের কণ্ঠ
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handlePlaySample}
+                      disabled={playingSample}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FDF7E9] hover:bg-[#F7EBCC] border border-[#EEDBB0] text-[#7C5511] text-[11px] font-bold cursor-pointer disabled:opacity-60"
+                    >
+                      <Volume2 className="w-3 h-3" />
+                      {playingSample ? 'চলছে...' : 'নমুনা শুনুন'}
+                    </button>
+                  </div>
+                  <select
+                    id="voice-selector"
+                    value={voiceName}
+                    onChange={(e) => onChangeVoiceName(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-[#D8D1C2] bg-white text-xs font-semibold text-[#1A2624] focus:outline-none focus:ring-2 focus:ring-[#0D5B4B]/25"
+                  >
+                    {GEMINI_TUTOR_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label} — {v.desc}{v.liveSupported ? ' (লাইভ ✓)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Persistent IndexedDB Audio Cache */}
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#EAE3D2]">
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[#4F635E]">
+                  <Database className="w-3.5 h-3.5 text-[#0D5B4B]" />
+                  অডিও ক্যাশ: {toBn(cacheStats.count || 0)}টি ক্লিপ
+                  {cacheStats.bytes > 0
+                    ? ` (${(cacheStats.bytes / (1024 * 1024)).toFixed(1)} MB)`
+                    : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearCache}
+                  disabled={clearingCache || !cacheStats.count}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-[#D8D1C2] text-[11px] font-bold text-[#9E2A2B] hover:bg-[#FDECEC] disabled:opacity-45 cursor-pointer"
+                >
+                  {clearingCache ? 'মুছছে...' : 'অডিও ক্যাশ মুছুন'}
+                </button>
+              </div>
             </div>
 
             {/* Optional Latency HUD Toggle */}

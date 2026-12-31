@@ -143,3 +143,48 @@ export async function consumeTtsTicket(uid, rawTurnId) {
   const res = await redisCommand(['EVAL', lua, '1', ttsTicketKey(uid, turnId)]);
   return Number(res) === 1;
 }
+
+/**
+ * Restores a consumed TTS ticket ONLY when streaming TTS fails upstream before emitting any audio,
+ * so the client's immediate unary /api/teacher/tts fallback can succeed cleanly.
+ */
+export async function restoreTtsTicket(uid, rawTurnId, ttlSeconds = 60) {
+  const turnId = sanitizeTurnId(rawTurnId);
+  if (!turnId) return;
+  try {
+    await redisCommand([
+      'SET',
+      ttsTicketKey(uid, turnId),
+      '1',
+      'NX',
+      'EX',
+      String(Math.max(15, Math.min(120, Math.round(Number(ttlSeconds) || 60)))),
+    ]);
+  } catch {}
+}
+
+function inflightKey(uid) {
+  return `quota:inflight:${uid}`;
+}
+
+/**
+ * Lightweight Redis in-flight guard used when a user approaches the lifetime cap (e.g., >=28/30).
+ * Prevents simultaneous double-taps from firing two parallel Gemini calls past 30/30.
+ */
+export async function acquireInflightGuard(uid, ttlSeconds = 20) {
+  const res = await redisCommand([
+    'SET',
+    inflightKey(uid),
+    '1',
+    'NX',
+    'EX',
+    String(Math.max(5, Math.min(60, Math.round(Number(ttlSeconds) || 20)))),
+  ]);
+  return res === 'OK';
+}
+
+export async function releaseInflightGuard(uid) {
+  try {
+    await redisCommand(['DEL', inflightKey(uid)]);
+  } catch {}
+}

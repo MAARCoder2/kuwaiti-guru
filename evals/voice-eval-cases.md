@@ -59,3 +59,23 @@
 | Chat thinking mode | Unset (default `MEDIUM`) | `thinkingLevel: "LOW"` (`gemini-3.8-flash`) | Lower time-to-first-token |
 | TTS payload | English preamble in `parts[0].text` | Verbatim `parts[0].text` + `speechMetadata.style` | Zero spoken instructions + shorter audio |
 | Reflection model | Cached chat model | `gemini-3.5-flash-lite` (`MINIMAL`) | Faster background Mini Harness² |
+
+## 7. Phase 2 — Streaming TTFA, Studio Harakat Voice, IndexedDB Cache & Live Mode
+- **Streaming TTFA Comparison (enable Latency HUD in Settings):**
+  - Record `encodeMs`, `llmMs`, **`ttfa` (`firstAudioMs`)**, `ttsMs`, and `totalMs` for **Fast (`gemini-3.5-flash-lite MINIMAL`)** vs **Smart (`gemini-3.8-flash LOW`)**.
+  - Verify `spokenScript` is emitted first in JSON and audio starts playing chunk-by-chunk before full synthesis ends.
+- **Kuwaiti Pronunciation Check (`gemini-3.8-flash-tts`, full `arabicHarakat`):**
+  - Test these 5 core Kuwaiti phrases on real device: `شْلُونَكْ`, `چَمْ`, `أَبِي`, `مَا كُو`, `شِنُو كَلَيْتْ؟`.
+  - Confirm **zero** English preamble is spoken aloud and `ch` (`چ`), `sh` (`ش`), and Gulf vowels sound clearer with Harakat than stripped plain text.
+  - Confirm any local fallback shows its explicit reason (`429 কোটা লিমিট`, `টিকেট মেয়াদ শেষ`, `অফলাইন`, `মডেল এরর`).
+- **Persistent IndexedDB Audio Cache Hit Test:**
+  - Play a curriculum phrase in `VoiceTeacherView` and `RevisionView`, reload the page, and replay → confirm **0 network requests**, `⚡ক্যাশ` badge, and `<50ms` start time.
+  - Confirm `অডিও ক্যাশ মুছুন` in Settings clears cached clips and resets count to `০`.
+- **Audit Fixes:**
+  - With `>60` mastered phrases + `2` weak phrases + `1` overdue learning phrase, `buildPrioritizedProgressSummary` retains all 3 non-mastered items (verified in `scripts/eval-smoke.mjs`).
+  - Near `30/30` (`>=28`), Redis `SET quota:inflight:{uid} 1 NX EX 20` prevents concurrent duplicate Gemini calls.
+  - `/api/teacher/tts-stream` rejects requests without a valid BYO key or one-time `quota:tts_ticket:{uid}:{turnId}` (`403`).
+- **Optional Real-Time Live Mode (`gemini-live-1`, BYO Key):**
+  - Tapping `লাইভ মোড (BYO)` without a BYO key opens `SettingsModal` with the friendly free-tier Live note.
+  - With a BYO key: connects over `v1beta` `BidiGenerateContent` with UPPERCASE `thinkingLevel: "MINIMAL"`, streams 16 kHz PCM in / 24 kHz PCM out, updates `inputTranscription` / `outputTranscription`, flushes audio immediately on barge-in (`serverContent.interrupted`), turns off hardware mic LED immediately on `শেষ করুন`/close/background, and displays a calm `"আবার চালু করুন"` prompt on 120s idle timeout (`1008` / `GoAway`).
+

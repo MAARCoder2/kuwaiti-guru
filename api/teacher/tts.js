@@ -22,6 +22,7 @@ export default async function handler(req, res) {
     voiceName = DEFAULT_TUTOR_VOICE,
     style = DEFAULT_TTS_STYLE,
     arabicOnly = false,
+    ttsModel = '',
   } = body;
 
   const cleanText = String(text || '').trim().slice(0, 700);
@@ -58,6 +59,7 @@ export default async function handler(req, res) {
     voiceName,
     style,
     arabicOnly,
+    preferredModel: ttsModel,
   });
 
   if (!ttsRes.ok) {

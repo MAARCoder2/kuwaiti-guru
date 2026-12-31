@@ -71,7 +71,16 @@ export async function callServerTeacherChat({ idToken, geminiKey = '', payload }
   return { ok: true, status: resp.status, ...data };
 }
 
-export async function callServerTeacherTts({ idToken, geminiKey = '', text, voiceName, style, turnId = '', arabicOnly = false }) {
+export async function callServerTeacherTts({
+  idToken,
+  geminiKey = '',
+  text,
+  voiceName,
+  style,
+  turnId = '',
+  arabicOnly = false,
+  ttsModel = '',
+}) {
   const resp = await fetch('/api/teacher/tts', {
     method: 'POST',
     headers: await buildHeaders({ idToken, geminiKey }),
@@ -81,6 +90,7 @@ export async function callServerTeacherTts({ idToken, geminiKey = '', text, voic
       style,
       turnId,
       arabicOnly,
+      ttsModel,
     }),
   });
   const data = await resp.json().catch(() => ({}));
@@ -98,5 +108,112 @@ export async function callServerTeacherTts({ idToken, geminiKey = '', text, voic
     model: data?.model || '',
     ttsMs: Number(data?.ttsMs) || 0,
     status: resp.status,
+  };
+}
+
+/**
+ * Streams headerless 24 kHz 16-bit LE mono PCM chunks from /api/teacher/tts-stream (NDJSON).
+ */
+export async function callServerTeacherTtsStream({
+  idToken,
+  geminiKey = '',
+  text,
+  voiceName,
+  style,
+  turnId = '',
+  arabicOnly = false,
+  ttsModel = '',
+  signal,
+  onChunk,
+}) {
+  const resp = await fetch('/api/teacher/tts-stream', {
+    method: 'POST',
+    headers: await buildHeaders({ idToken, geminiKey }),
+    body: JSON.stringify({
+      text,
+      voiceName,
+      style,
+      turnId,
+      arabicOnly,
+      ttsModel,
+    }),
+    signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    const data = await resp.json().catch(() => ({}));
+    return {
+      ok: false,
+      status: resp.status,
+      error: data?.error || `HTTP ${resp.status}`,
+    };
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let chunkCount = 0;
+  let lastModel = '';
+  let doneEvent = null;
+  let errEvent = null;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let evt;
+        try {
+          evt = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (evt.t === 'chunk' && evt.b64) {
+          chunkCount += 1;
+          lastModel = evt.model || lastModel;
+          onChunk?.({ base64: evt.b64, mimeType: evt.mime || 'audio/l16;codec=pcm;rate=24000', model: lastModel });
+        } else if (evt.t === 'done') {
+          doneEvent = evt;
+        } else if (evt.t === 'error') {
+          errEvent = evt;
+        }
+      }
+    }
+    if (buffer.trim()) {
+      try {
+        const evt = JSON.parse(buffer.trim());
+        if (evt.t === 'chunk' && evt.b64) {
+          chunkCount += 1;
+          lastModel = evt.model || lastModel;
+          onChunk?.({ base64: evt.b64, mimeType: evt.mime || 'audio/l16;codec=pcm;rate=24000', model: lastModel });
+        } else if (evt.t === 'done') doneEvent = evt;
+        else if (evt.t === 'error') errEvent = evt;
+      } catch {}
+    }
+  } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError') {
+      return { ok: false, aborted: true, status: 499, error: 'Aborted' };
+    }
+    return { ok: false, status: 0, error: e?.message || 'STREAM_READ_FAILED' };
+  }
+
+  if (chunkCount > 0) {
+    return {
+      ok: true,
+      model: doneEvent?.model || lastModel,
+      ttsMs: Number(doneEvent?.ttsMs) || 0,
+      chunkCount,
+      status: 200,
+    };
+  }
+  return {
+    ok: false,
+    status: Number(errEvent?.status) || 502,
+    error: errEvent?.error || 'TTS_STREAM_EMPTY',
   };
 }

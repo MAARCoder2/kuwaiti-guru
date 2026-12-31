@@ -9,11 +9,15 @@ import {
   getQuotaStatus,
   chargeTurnAtomically,
   consumeTtsTicket,
+  restoreTtsTicket,
+  acquireInflightGuard,
+  releaseInflightGuard,
 } from './api/_lib/quota.js';
 import {
   buildServerSystemPrompt,
   callServerGeminiTeacher,
   callServerGeminiTts,
+  callServerGeminiTtsStream,
   DEFAULT_TUTOR_VOICE,
   DEFAULT_TTS_STYLE,
 } from './api/_lib/gemini.js';
@@ -66,8 +70,9 @@ app.get('/api/quota', requireAuth, async (req, res) => {
 });
 
 app.post('/api/teacher/chat', requireAuth, async (req, res) => {
+  let inflightAcquired = false;
+  const uid = req.user.uid;
   try {
-    const uid = req.user.uid;
     const {
       turnId = '',
       spaceId = 'bn__ar-kw',
@@ -75,6 +80,7 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
       audioBase64 = '',
       audioMimeType = 'audio/webm',
       languageFocus = 'bn',
+      speedMode = 'fast',
       dayNumber = 1,
       phraseId = '',
       mode = 'voice_lesson',
@@ -109,6 +115,15 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
           remaining: 0,
         });
       }
+      if (currentQuota.freeTurnsUsed >= FREE_TURNS_LIMIT - 2) {
+        inflightAcquired = await acquireInflightGuard(uid, 20);
+        if (!inflightAcquired) {
+          return res.status(429).json({
+            error: 'TURN_IN_FLIGHT',
+            message: 'আগের উত্তরটি এখনো তৈরি হচ্ছে—একটু অপেক্ষা করুন।',
+          });
+        }
+      }
     }
 
     const systemPrompt = buildServerSystemPrompt({
@@ -128,6 +143,7 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
       audioBase64: cleanAudio,
       audioMimeType,
       languageFocus,
+      speedMode: speedMode === 'smart' ? 'smart' : 'fast',
     });
 
     if (!aiResult.ok || !aiResult.banglaReply) {
@@ -162,6 +178,10 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('Teacher chat error:', err);
     return res.status(500).json({ error: 'Internal teacher error' });
+  } finally {
+    if (inflightAcquired) {
+      await releaseInflightGuard(uid);
+    }
   }
 });
 
@@ -174,6 +194,7 @@ app.post('/api/teacher/tts', requireAuth, async (req, res) => {
       voiceName = DEFAULT_TUTOR_VOICE,
       style = DEFAULT_TTS_STYLE,
       arabicOnly = false,
+      ttsModel = '',
     } = req.body || {};
 
     const cleanText = String(text || '').trim().slice(0, 700);
@@ -200,6 +221,7 @@ app.post('/api/teacher/tts', requireAuth, async (req, res) => {
       voiceName,
       style,
       arabicOnly,
+      preferredModel: ttsModel,
     });
     if (!ttsRes.ok) {
       const status = ttsRes.status === 429 ? 429 : ttsRes.status === 401 || ttsRes.status === 403 ? 401 : 502;
@@ -209,6 +231,95 @@ app.post('/api/teacher/tts', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('Teacher TTS error:', err);
     return res.status(500).json({ error: 'Internal TTS error' });
+  }
+});
+
+app.post('/api/teacher/tts-stream', requireAuth, async (req, res) => {
+  const uid = req.user.uid;
+  const {
+    text = '',
+    turnId = '',
+    voiceName = DEFAULT_TUTOR_VOICE,
+    style = DEFAULT_TTS_STYLE,
+    arabicOnly = false,
+    ttsModel = '',
+  } = req.body || {};
+
+  const cleanText = String(text || '').trim().slice(0, 700);
+  if (!cleanText) return res.status(400).json({ error: 'MISSING_TEXT' });
+
+  const byoKey = extractByoGeminiKey(req);
+  const useServerKey = !byoKey;
+  const apiKey = byoKey || process.env.GEMINI_API_KEY || '';
+  if (!apiKey) return res.status(503).json({ error: 'SERVER_KEY_NOT_CONFIGURED' });
+
+  if (useServerKey) {
+    if (!isQuotaStoreConfigured()) {
+      return res.status(503).json({ error: 'QUOTA_STORE_NOT_CONFIGURED' });
+    }
+    try {
+      const validTicket = await consumeTtsTicket(uid, turnId);
+      if (!validTicket) {
+        return res.status(403).json({ error: 'INVALID_OR_EXPIRED_TTS_TICKET' });
+      }
+    } catch (err) {
+      return res.status(503).json({ error: err.message || 'Ticket verification failed' });
+    }
+  }
+
+  const controller = new AbortController();
+  const handleClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', handleClose);
+
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let emittedChunks = 0;
+  const writeEvent = (obj) => {
+    if (res.writableEnded || controller.signal.aborted) return;
+    try {
+      res.write(`${JSON.stringify(obj)}\n`);
+    } catch {}
+  };
+
+  try {
+    const streamRes = await callServerGeminiTtsStream({
+      apiKey,
+      text: cleanText,
+      voiceName,
+      style,
+      arabicOnly,
+      preferredModel: ttsModel,
+      signal: controller.signal,
+      onChunk: ({ base64, mimeType, model }) => {
+        emittedChunks += 1;
+        writeEvent({ t: 'chunk', b64: base64, mime: mimeType, model });
+      },
+    });
+    if (streamRes.ok && emittedChunks > 0) {
+      writeEvent({ t: 'done', model: streamRes.model, ttsMs: streamRes.ttsMs, chunks: emittedChunks });
+    } else if (!streamRes.aborted) {
+      if (useServerKey && emittedChunks === 0) {
+        await restoreTtsTicket(uid, turnId, 60);
+      }
+      writeEvent({ t: 'error', status: streamRes.status || 502, error: streamRes.error || 'TTS_STREAM_FAILED' });
+    }
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      if (useServerKey && emittedChunks === 0) {
+        await restoreTtsTicket(uid, turnId, 60);
+      }
+      writeEvent({ t: 'error', status: 502, error: err?.message || 'TTS_STREAM_FAILED' });
+    }
+  } finally {
+    res.off('close', handleClose);
+    if (!res.writableEnded) res.end();
   }
 });
 

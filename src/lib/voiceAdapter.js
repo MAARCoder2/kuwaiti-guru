@@ -1,16 +1,52 @@
 import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry.js';
-import { askTeacher, generateTutorSpeech, DEFAULT_TUTOR_VOICE, DEFAULT_TTS_STYLE } from './teacherEngine.js';
-import { callServerTeacherChat, callServerTeacherTts } from './apiClient.js';
+import {
+  askTeacher,
+  generateTutorSpeech,
+  generateTutorSpeechStream,
+  DEFAULT_TUTOR_VOICE,
+  DEFAULT_TTS_STYLE,
+  DEFAULT_STUDIO_TTS_MODEL,
+} from './teacherEngine.js';
+import { callServerTeacherChat, callServerTeacherTts, callServerTeacherTtsStream } from './apiClient.js';
 import { stopSpeaking, cancelPendingSpeechRequests } from './voice.js';
 
 /**
+ * Prioritizes weak phrases first, then overdue learning, then active learning, then mastered
+ * BEFORE slicing to 60 so learners with >60 mastered phrases NEVER lose due weak phrases.
+ */
+export function buildPrioritizedProgressSummary(progressMap, { maxItems = 60, now = Date.now() } = {}) {
+  const rank = (p) => {
+    if (p.status === 'weak') return 0;
+    if (p.status === 'learning') {
+      const isDue = !p.nextReviewAt || Number(p.nextReviewAt) <= now;
+      return isDue ? 1 : 2;
+    }
+    return 3; // mastered
+  };
+
+  return Object.values(progressMap || {})
+    .filter((p) => p && (p.status === 'weak' || p.status === 'learning' || p.status === 'mastered'))
+    .sort((a, b) => rank(a) - rank(b) || (Number(a.nextReviewAt) || 0) - (Number(b.nextReviewAt) || 0))
+    .slice(0, maxItems)
+    .map((p) => ({
+      phraseId: p.phraseId,
+      dayNumber: p.dayNumber,
+      status: p.status,
+      nextReviewAt: p.nextReviewAt || 0,
+    }));
+}
+
+/**
  * Pluggable VoiceAdapter Boundary.
- * Phase 3 (Current): Cascade multimodal turn (Audio -> Gemini 3.8 Flash LOW -> Gemini 3.8 TTS WAV)
- * Phase 4 (Future):  Swap in a `createLiveWebRtcVoiceAdapter()` for gemini-live-1 without touching UI components!
+ * - Cascade (Default): Audio -> Gemini 3.5 Lite MINIMAL / 3.8 Flash LOW -> Gemini 3.8 TTS Streaming PCM
+ * - Live (Optional BYO): Swap in `createLiveVoiceAdapter()` for gemini-live-1 WebSocket
  */
 export function createCascadeVoiceAdapter({
   getAuthToken,
   getGeminiKey,
+  getSpeedMode,
+  getTtsModel,
+  getVoiceName,
   spaceId = DEFAULT_SPACE_ID,
 } = {}) {
   const pack = getLanguagePack(spaceId);
@@ -25,6 +61,20 @@ export function createCascadeVoiceAdapter({
       } catch {}
     }
     return { geminiKey, idToken };
+  }
+
+  function resolveVoicePrefs(overrideVoice, overrideModel) {
+    const prefVoice =
+      overrideVoice ||
+      (typeof getVoiceName === 'function' ? getVoiceName() : '') ||
+      pack.voiceConfig?.voiceName ||
+      DEFAULT_TUTOR_VOICE;
+    const prefModel =
+      overrideModel ||
+      (typeof getTtsModel === 'function' ? getTtsModel() : '') ||
+      pack.voiceConfig?.ttsModel ||
+      DEFAULT_STUDIO_TTS_MODEL;
+    return { prefVoice, prefModel };
   }
 
   return {
@@ -42,13 +92,15 @@ export function createCascadeVoiceAdapter({
       dayNumber,
       phraseId,
       mode = 'voice_lesson',
+      speedMode,
       recentTurns = [],
     }) {
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const { geminiKey, idToken } = await resolveKeyAndToken();
+      const effectiveSpeedMode =
+        speedMode || (typeof getSpeedMode === 'function' ? getSpeedMode() : '') || 'fast';
 
       // Priority 1: Signed-in user without BYO key -> Vercel serverless enforces 30 lifetime free turns in Upstash Redis!
-      // Also works if server endpoint is available with BYO key forwarding, falling back cleanly to direct BYO call.
       if (idToken && !geminiKey) {
         const res = await callServerTeacherChat({
           idToken,
@@ -62,6 +114,7 @@ export function createCascadeVoiceAdapter({
             dayNumber,
             phraseId,
             mode,
+            speedMode: effectiveSpeedMode,
             recentTurns: recentTurns.slice(-4),
             profileSnapshot: profile
               ? {
@@ -83,15 +136,7 @@ export function createCascadeVoiceAdapter({
                     profile?.spaces?.[pack.spaceId]?.learnerHarness || profile.learnerHarness || null,
                 }
               : null,
-            progressSummary: Object.values(progressMap || {})
-              .filter((p) => p && (p.status === 'weak' || p.status === 'learning' || p.status === 'mastered'))
-              .slice(0, 60)
-              .map((p) => ({
-                phraseId: p.phraseId,
-                dayNumber: p.dayNumber,
-                status: p.status,
-                nextReviewAt: p.nextReviewAt || 0,
-              })),
+            progressSummary: buildPrioritizedProgressSummary(progressMap, { maxItems: 60 }),
           },
         });
 
@@ -140,6 +185,7 @@ export function createCascadeVoiceAdapter({
         dayNumber,
         phraseId,
         mode,
+        speedMode: effectiveSpeedMode,
         recentTurns,
         geminiKey,
         spaceId: pack.spaceId,
@@ -157,9 +203,9 @@ export function createCascadeVoiceAdapter({
       };
     },
 
-    async synthesize({ text, turnId = '', arabicOnly = false, voiceName, style }) {
+    async synthesize({ text, turnId = '', arabicOnly = false, voiceName, style, ttsModel, signal }) {
       const { geminiKey, idToken } = await resolveKeyAndToken();
-      const chosenVoice = voiceName || pack.voiceConfig?.voiceName || DEFAULT_TUTOR_VOICE;
+      const { prefVoice, prefModel } = resolveVoicePrefs(voiceName, ttsModel);
       const chosenStyle = arabicOnly
         ? 'clear, warm, measured pronunciation'
         : style || pack.voiceConfig?.ttsStyle || DEFAULT_TTS_STYLE;
@@ -169,9 +215,11 @@ export function createCascadeVoiceAdapter({
         return generateTutorSpeech({
           text,
           apiKey: geminiKey,
-          voiceName: chosenVoice,
+          voiceName: prefVoice,
           style: chosenStyle,
           arabicOnly,
+          preferredModel: prefModel,
+          signal,
         });
       }
 
@@ -180,10 +228,57 @@ export function createCascadeVoiceAdapter({
         return callServerTeacherTts({
           idToken,
           text,
-          voiceName: chosenVoice,
+          voiceName: prefVoice,
           style: chosenStyle,
           turnId,
           arabicOnly,
+          ttsModel: prefModel,
+        });
+      }
+
+      return { ok: false, error: 'Missing TTS key or turn ticket', status: 0 };
+    },
+
+    async synthesizeStream({
+      text,
+      turnId = '',
+      arabicOnly = false,
+      voiceName,
+      style,
+      ttsModel,
+      signal,
+      onChunk,
+    }) {
+      const { geminiKey, idToken } = await resolveKeyAndToken();
+      const { prefVoice, prefModel } = resolveVoicePrefs(voiceName, ttsModel);
+      const chosenStyle = arabicOnly
+        ? 'clear, warm, measured pronunciation'
+        : style || pack.voiceConfig?.ttsStyle || DEFAULT_TTS_STYLE;
+
+      if (geminiKey) {
+        return generateTutorSpeechStream({
+          text,
+          apiKey: geminiKey,
+          voiceName: prefVoice,
+          style: chosenStyle,
+          arabicOnly,
+          preferredModel: prefModel,
+          signal,
+          onChunk,
+        });
+      }
+
+      if (idToken && turnId) {
+        return callServerTeacherTtsStream({
+          idToken,
+          text,
+          voiceName: prefVoice,
+          style: chosenStyle,
+          turnId,
+          arabicOnly,
+          ttsModel: prefModel,
+          signal,
+          onChunk,
         });
       }
 

@@ -2,12 +2,14 @@ import React, { useState } from 'react';
 import { Volume2, CheckCircle2, RotateCcw, Sparkles, Eye } from 'lucide-react';
 import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry';
 import { playOrGenerateCachedSpeech, unlockAudioPlayback } from '../lib/voice';
+import { buildAudioCacheKey } from '../lib/audioCache';
 import { upsertPhraseProgress } from '../lib/store';
 
 export default function RevisionView({
   user,
   progressMap,
   voiceAdapter = null,
+  voiceName = 'Charon',
   spaceId = DEFAULT_SPACE_ID,
   onOpenDay,
 }) {
@@ -15,6 +17,7 @@ export default function RevisionView({
   const [playingId, setPlayingId] = useState('');
   const pack = getLanguagePack(spaceId);
   const allPhrases = pack.getAllPhrases();
+  const studioModel = pack.voiceConfig?.ttsModel || 'gemini-3.8-flash-tts';
 
   const weakPhrases = allPhrases.filter((p) => {
     const st = progressMap[p.id]?.status;
@@ -22,23 +25,43 @@ export default function RevisionView({
   });
 
   const handleListenPhrase = (phrase, slow = true) => {
-    const clean = String(phrase?.arabicPlain || phrase?.arabicHarakat || '').trim();
-    if (!clean) return;
+    const harakatText = String(phrase?.arabicHarakat || phrase?.arabicPlain || '').trim();
+    const plainFallback = String(phrase?.arabicPlain || phrase?.arabicHarakat || '').trim();
+    if (!harakatText) return;
     unlockAudioPlayback();
     setPlayingId(phrase.id);
+    const cacheKey = buildAudioCacheKey({
+      ttsModel: studioModel,
+      voiceName: voiceName || pack.voiceConfig?.voiceName || 'Charon',
+      arabicOnly: true,
+      text: harakatText,
+    });
 
     playOrGenerateCachedSpeech({
-      cacheKey: `ar:${clean}`,
-      text: clean,
+      cacheKey,
+      text: harakatText,
       playbackRate: slow ? 0.72 : 1.0,
       fallbackLang: pack.voiceConfig?.fallbackTargetLang || 'ar-KW',
-      fallbackText: clean,
-      ttsFn: voiceAdapter
-        ? () =>
-            voiceAdapter.synthesize({
-              text: clean,
+      fallbackText: plainFallback,
+      streamFn: voiceAdapter
+        ? ({ signal, onChunk }) =>
+            voiceAdapter.synthesizeStream({
+              text: harakatText,
               arabicOnly: true,
-              voiceName: pack.voiceConfig?.voiceName,
+              voiceName: voiceName || pack.voiceConfig?.voiceName,
+              ttsModel: studioModel,
+              signal,
+              onChunk,
+            })
+        : null,
+      ttsFn: voiceAdapter
+        ? ({ signal } = {}) =>
+            voiceAdapter.synthesize({
+              text: harakatText,
+              arabicOnly: true,
+              voiceName: voiceName || pack.voiceConfig?.voiceName,
+              ttsModel: studioModel,
+              signal,
             })
         : null,
       onEnd: () => setPlayingId((cur) => (cur === phrase.id ? '' : cur)),

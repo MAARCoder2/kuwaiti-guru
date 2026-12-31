@@ -21,6 +21,9 @@ import SettingsModal from './components/SettingsModal';
 
 const GEMINI_KEY_STORAGE = 'kuwaiti_guru_gemini_key_v1';
 const LATENCY_HUD_STORAGE = 'kuwaiti_guru_show_latency_hud_v1';
+const SPEED_MODE_STORAGE = 'kuwaiti_guru_speed_mode_v1';
+const TTS_MODEL_STORAGE = 'kuwaiti_guru_tts_model_v1';
+const VOICE_NAME_STORAGE = 'kuwaiti_guru_voice_name_v1';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -37,7 +40,7 @@ export default function App() {
   const [activeDay, setActiveDay] = useState(1);
 
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsReason, setSettingsReason] = useState('manual'); // 'manual' | 'exhausted'
+  const [settingsReason, setSettingsReason] = useState('manual'); // 'manual' | 'exhausted' | 'live_requires_key'
   const [quota, setQuota] = useState(null); // { freeTurnsLimit, freeTurnsUsed, remaining, role }
   const [quotaError, setQuotaError] = useState('');
 
@@ -55,10 +58,39 @@ export default function App() {
       return false;
     }
   });
+  const [speedMode, setSpeedMode] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SPEED_MODE_STORAGE);
+      return saved === 'smart' ? 'smart' : 'fast';
+    } catch {
+      return 'fast';
+    }
+  });
+  const [ttsModel, setTtsModel] = useState(() => {
+    try {
+      const saved = localStorage.getItem(TTS_MODEL_STORAGE);
+      return saved === 'gemini-3.8-flash-lite-tts' ? 'gemini-3.8-flash-lite-tts' : 'gemini-3.8-flash-tts';
+    } catch {
+      return 'gemini-3.8-flash-tts';
+    }
+  });
+  const [voiceName, setVoiceName] = useState(() => {
+    try {
+      return localStorage.getItem(VOICE_NAME_STORAGE) || 'Charon';
+    } catch {
+      return 'Charon';
+    }
+  });
 
   const geminiKeyRef = useRef(geminiKey);
+  const speedModeRef = useRef(speedMode);
+  const ttsModelRef = useRef(ttsModel);
+  const voiceNameRef = useRef(voiceName);
   const userRef = useRef(user);
   geminiKeyRef.current = geminiKey;
+  speedModeRef.current = speedMode;
+  ttsModelRef.current = ttsModel;
+  voiceNameRef.current = voiceName;
   userRef.current = user;
 
   const activeSpaceId = profile?.activeSpaceId || DEFAULT_SPACE_ID;
@@ -89,7 +121,8 @@ export default function App() {
 
   const openSettings = useCallback(
     (reason = 'manual') => {
-      setSettingsReason(reason === 'exhausted' ? 'exhausted' : 'manual');
+      const allowed = reason === 'exhausted' || reason === 'live_requires_key' ? reason : 'manual';
+      setSettingsReason(allowed);
       setShowSettings(true);
       refreshQuota();
     },
@@ -111,6 +144,9 @@ export default function App() {
       createCascadeVoiceAdapter({
         getAuthToken,
         getGeminiKey: () => geminiKeyRef.current,
+        getSpeedMode: () => speedModeRef.current,
+        getTtsModel: () => ttsModelRef.current,
+        getVoiceName: () => voiceNameRef.current,
         spaceId: activeSpaceId,
       }),
     [getAuthToken, activeSpaceId]
@@ -194,6 +230,30 @@ export default function App() {
     setShowLatencyHud(val);
     try {
       localStorage.setItem(LATENCY_HUD_STORAGE, val ? '1' : '0');
+    } catch {}
+  };
+
+  const handleChangeSpeedMode = (next) => {
+    const val = next === 'smart' ? 'smart' : 'fast';
+    setSpeedMode(val);
+    try {
+      localStorage.setItem(SPEED_MODE_STORAGE, val);
+    } catch {}
+  };
+
+  const handleChangeTtsModel = (next) => {
+    const val = next === 'gemini-3.8-flash-lite-tts' ? 'gemini-3.8-flash-lite-tts' : 'gemini-3.8-flash-tts';
+    setTtsModel(val);
+    try {
+      localStorage.setItem(TTS_MODEL_STORAGE, val);
+    } catch {}
+  };
+
+  const handleChangeVoiceName = (next) => {
+    const val = String(next || 'Charon').trim() || 'Charon';
+    setVoiceName(val);
+    try {
+      localStorage.setItem(VOICE_NAME_STORAGE, val);
     } catch {}
   };
 
@@ -351,6 +411,9 @@ export default function App() {
               if (nextQ) setQuotaError('');
             }}
             voiceAdapter={voiceAdapter}
+            speedMode={speedMode}
+            ttsModel={ttsModel}
+            voiceName={voiceName}
             spaceId={activeSpaceId}
             showLatencyHud={showLatencyHud}
             onOpenSettings={openSettings}
@@ -371,6 +434,7 @@ export default function App() {
             user={user}
             progressMap={progressMap}
             voiceAdapter={voiceAdapter}
+            voiceName={voiceName}
             spaceId={activeSpaceId}
             onOpenDay={(d) => {
               setActiveDay(d);
@@ -428,6 +492,13 @@ export default function App() {
           reason={settingsReason}
           showLatencyHud={showLatencyHud}
           onToggleLatencyHud={handleToggleLatencyHud}
+          speedMode={speedMode}
+          onChangeSpeedMode={handleChangeSpeedMode}
+          ttsModel={ttsModel}
+          onChangeTtsModel={handleChangeTtsModel}
+          voiceName={voiceName}
+          onChangeVoiceName={handleChangeVoiceName}
+          voiceAdapter={voiceAdapter}
           onSave={handleSaveGeminiKey}
           onClose={() => setShowSettings(false)}
         />
