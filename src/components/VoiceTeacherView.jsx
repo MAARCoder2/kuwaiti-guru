@@ -61,6 +61,7 @@ export default function VoiceTeacherView({
   onProfileUpdate,
   geminiKey,
   quota = null,
+  quotaError = '',
   onQuotaUpdate,
   voiceAdapter = null,
   spaceId = DEFAULT_SPACE_ID,
@@ -1082,6 +1083,10 @@ export default function VoiceTeacherView({
                   <>
                     <Sparkles className="w-3 h-3 text-[#F9D976]" /> নিজের AI কী ✓
                   </>
+                ) : quotaError && !quota ? (
+                  <>
+                    <AlertCircle className="w-3 h-3 text-[#F9D976]" /> কোটা চেক করুন
+                  </>
                 ) : isQuotaExhausted ? (
                   <>
                     <KeyRound className="w-3 h-3" /> {toBnDigits(0)}/{toBnDigits(quotaLimit)} ফ্রি
@@ -1092,7 +1097,7 @@ export default function VoiceTeacherView({
                   </>
                 )}
               </span>
-              {!geminiKey && !engineStatus.error && !isQuotaExhausted && quotaRemaining > 5 && (
+              {!geminiKey && !engineStatus.error && !isQuotaExhausted && !quotaError && quotaRemaining > 5 && (
                 <span className="w-full h-1 bg-white/25 rounded-full overflow-hidden mt-0.5">
                   <span
                     className="block h-full bg-[#2ED8A7] rounded-full transition-all"
@@ -1100,10 +1105,31 @@ export default function VoiceTeacherView({
                   />
                 </span>
               )}
+              {geminiKey && quota && (
+                <span className="text-[9px] text-white/85 leading-none mt-0.5">
+                  ফ্রি বাকি {toBnDigits(quotaRemaining)}/{toBnDigits(quotaLimit)}
+                </span>
+              )}
             </button>
           </div>
         </div>
       </div>
+
+      {/* Honest Server Quota Error Strip (only when no BYO key and /api/quota failed) */}
+      {!geminiKey && !quota && quotaError && (
+        <div className="bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] px-4 py-2.5 rounded-2xl text-xs flex items-center justify-between gap-2">
+          <span>
+            ফ্রি ট্রায়াল সার্ভার স্ট্যাটাস: <code className="font-mono font-bold">{quotaError}</code>
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenSettings?.('manual')}
+            className="shrink-0 px-3 py-1 rounded-xl bg-[#0D5B4B] text-white font-bold cursor-pointer"
+          >
+            সেটিংস
+          </button>
+        </div>
+      )}
 
       {/* Low Quota Warm Gold Strip (1–5 free turns remaining) */}
       {!geminiKey && quota && quotaRemaining >= 1 && quotaRemaining <= 5 && (

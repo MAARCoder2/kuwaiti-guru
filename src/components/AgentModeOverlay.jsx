@@ -1,6 +1,11 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertCircle, KeyRound, Mic, RotateCcw, Gauge } from 'lucide-react';
 import { KuwaitiGuruAgentOrb } from './KuwaitiGuruAgentOrb';
+
+function toBn(n) {
+  return String(n).replace(/\d/g, (d) => ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'][Number(d)]);
+}
 
 function getStatusLabel(state, talkMode) {
   if (state === 'listening') {
@@ -60,6 +65,15 @@ export function AgentModeOverlay({
   onRetry,
   onClose,
 }) {
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return undefined;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const needsMicSetup =
@@ -77,9 +91,9 @@ export function AgentModeOverlay({
   const statusHint = getStatusHint(state);
   const isTapMode = talkMode === 'tap';
 
-  return (
+  const overlayContent = (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-[#FAF9F4]/95 backdrop-blur-md p-5 sm:p-6"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-[#FAF9F4]/98 backdrop-blur-md p-5 sm:p-6 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-label="উস্তাদ কুয়েতি এজেন্ট মোড"
@@ -101,9 +115,19 @@ export function AgentModeOverlay({
               {voiceBadgeText}
             </span>
           )}
-          {!hasByoKey && quota && (
-            <span
-              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
+          {hasByoKey ? (
+            <button
+              type="button"
+              onClick={() => onOpenSettings?.('manual')}
+              className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#E3F5EE] text-[#0D5B4B] border border-[#B5DFD2] cursor-pointer"
+            >
+              নিজের কী ✓{quota ? ` • ফ্রি ${toBn(quota.remaining)}/${toBn(quota.freeTurnsLimit)}` : ''}
+            </button>
+          ) : quota ? (
+            <button
+              type="button"
+              onClick={() => onOpenSettings?.(quota.remaining <= 0 ? 'exhausted' : 'manual')}
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold cursor-pointer ${
                 quota.remaining <= 0
                   ? 'bg-[#FDECEC] text-[#9E2A2B] border border-[#F5C2C2]'
                   : quota.remaining <= 5
@@ -111,9 +135,9 @@ export function AgentModeOverlay({
                   : 'bg-[#1D9A78]/15 text-[#0D5B4B]'
               }`}
             >
-              {quota.remaining}/{quota.freeTurnsLimit} ফ্রি
-            </span>
-          )}
+              {toBn(quota.remaining)}/{toBn(quota.freeTurnsLimit)} ফ্রি
+            </button>
+          ) : null}
         </div>
         <button
           type="button"
@@ -343,4 +367,6 @@ export function AgentModeOverlay({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(overlayContent, document.body) : overlayContent;
 }

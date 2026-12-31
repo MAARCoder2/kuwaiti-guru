@@ -28,6 +28,8 @@ import { FREE_TURNS_LIMIT } from '../lib/apiClient';
 export default function SettingsModal({
   geminiKey,
   quota = null,
+  quotaError = '',
+  onRefreshQuota,
   reason = 'manual', // 'manual' | 'exhausted'
   showLatencyHud = false,
   onToggleLatencyHud,
@@ -47,6 +49,9 @@ export default function SettingsModal({
     reason === 'exhausted' || (quota && Number(quota.remaining) <= 0 && !geminiKey);
   const limit = Number(quota?.freeTurnsLimit) || FREE_TURNS_LIMIT;
   const used = Math.min(limit, Math.max(0, Number(quota?.freeTurnsUsed) || (isExhausted ? limit : 0)));
+  const remaining = Math.max(0, limit - used);
+
+  const toBn = (n) => String(n).replace(/\d/g, (d) => ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'][Number(d)]);
 
   useEffect(() => {
     if (view === 'setup') {
@@ -108,7 +113,7 @@ export default function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 overflow-y-auto"
+      className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-label={view === 'guide' ? 'ফ্রি API কী গাইডবুক' : 'Google Gemini AI সেটিংস'}
@@ -149,8 +154,37 @@ export default function SettingsModal({
               </button>
             </div>
 
-            {/* Quota Summary Strip */}
-            {(quota || isExhausted) && (
+            {/* Active Mode & Server Free-Trial Quota Strip (ALWAYS visible!) */}
+            {geminiKey && (
+              <div className="rounded-2xl p-3 bg-[#E3F5EE]/70 border border-[#B5DFD2] text-xs text-[#0D5B4B] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold">এখন চলছে: নিজের Gemini API কী ✓</span>
+                  {quota && (
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-[#B5DFD2] text-[10px] font-bold">
+                      ফ্রি টার্ন বাকি: {toBn(remaining)}/{toBn(limit)}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#364943] leading-snug">
+                  নিজের API কী সেভ থাকায় ফ্রি ট্রায়ালের পিল লুকানো আছে। ফ্রি ট্রায়াল ব্যবহার/টেস্ট করতে নিচের বাটনে ট্যাপ করুন:
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVal('');
+                    setTestResult(null);
+                    onSave('');
+                    onRefreshQuota?.();
+                    onClose();
+                  }}
+                  className="w-full py-2 rounded-xl bg-white hover:bg-[#FAF9F4] border border-[#0D5B4B]/30 text-[#0D5B4B] text-xs font-bold cursor-pointer"
+                >
+                  ৩০টি ফ্রি ভয়েস টার্নে ফিরে যান (কী সরান)
+                </button>
+              </div>
+            )}
+
+            {(quota || isExhausted) && !geminiKey && (
               <div
                 className={`rounded-2xl px-3.5 py-2.5 border text-xs flex items-center justify-between gap-2 ${
                   isExhausted
@@ -159,11 +193,28 @@ export default function SettingsModal({
                 }`}
               >
                 <span className="font-bold">
-                  ব্যবহৃত ফ্রি টার্ন: {used} / {limit} ({Math.round((used / limit) * 100)}%)
+                  ব্যবহৃত ফ্রি টার্ন: {toBn(used)} / {toBn(limit)} ({toBn(Math.round((used / limit) * 100))}%)
                 </span>
                 <span className="font-semibold">
-                  {isExhausted ? 'কী যোগ করলে আনলিমিটেড!' : `বাকি ${Math.max(0, limit - used)}টি`}
+                  {isExhausted ? 'কী যোগ করলে আনলিমিটেড!' : `বাকি ${toBn(remaining)}টি`}
                 </span>
+              </div>
+            )}
+
+            {!quota && !isExhausted && quotaError && (
+              <div className="rounded-2xl px-3.5 py-2.5 border border-[#EEDBB0] bg-[#FDF7E9] text-[#7C5511] text-[11px] flex items-center justify-between gap-2">
+                <span>
+                  ফ্রি কোটা স্ট্যাটাস পাওয়া যায়নি (<code className="font-mono">{quotaError}</code>)
+                </span>
+                {onRefreshQuota && (
+                  <button
+                    type="button"
+                    onClick={() => onRefreshQuota()}
+                    className="shrink-0 px-2.5 py-1 rounded-lg bg-white border border-[#EEDBB0] font-bold cursor-pointer"
+                  >
+                    আবার চেক
+                  </button>
+                )}
               </div>
             )}
 

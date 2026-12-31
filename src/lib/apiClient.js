@@ -8,22 +8,35 @@ async function buildHeaders({ idToken = '', geminiKey = '' } = {}) {
 }
 
 export async function fetchServerQuota(idToken) {
-  if (!idToken) return null;
+  if (!idToken) return { ok: false, status: 0, error: 'NO_AUTH_TOKEN' };
   try {
     const resp = await fetch('/api/quota', {
       method: 'GET',
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    if (!resp.ok) return null;
-    const data = await resp.json();
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        error: data?.error || `HTTP_${resp.status}`,
+        message: data?.message || '',
+      };
+    }
     return {
+      ok: true,
+      status: resp.status,
       freeTurnsLimit: Number(data?.freeTurnsLimit) || FREE_TURNS_LIMIT,
       freeTurnsUsed: Math.max(0, Number(data?.freeTurnsUsed) || 0),
       remaining: Math.max(0, Number(data?.remaining ?? FREE_TURNS_LIMIT)),
       role: data?.role || 'learner',
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: err?.message || 'NETWORK_ERROR',
+    };
   }
 }
 

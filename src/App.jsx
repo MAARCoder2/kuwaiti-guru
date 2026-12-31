@@ -38,6 +38,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsReason, setSettingsReason] = useState('manual'); // 'manual' | 'exhausted'
   const [quota, setQuota] = useState(null); // { freeTurnsLimit, freeTurnsUsed, remaining, role }
+  const [quotaError, setQuotaError] = useState('');
 
   const [geminiKey, setGeminiKey] = useState(() => {
     try {
@@ -61,10 +62,38 @@ export default function App() {
 
   const activeSpaceId = profile?.activeSpaceId || DEFAULT_SPACE_ID;
 
-  const openSettings = useCallback((reason = 'manual') => {
-    setSettingsReason(reason === 'exhausted' ? 'exhausted' : 'manual');
-    setShowSettings(true);
+  const refreshQuota = useCallback(async (targetUser = null) => {
+    const u = targetUser || userRef.current;
+    if (!u || typeof u.getIdToken !== 'function') return null;
+    try {
+      const tok = await u.getIdToken();
+      const res = await fetchServerQuota(tok);
+      if (res?.ok) {
+        setQuota({
+          freeTurnsLimit: res.freeTurnsLimit,
+          freeTurnsUsed: res.freeTurnsUsed,
+          remaining: res.remaining,
+          role: res.role,
+        });
+        setQuotaError('');
+        return res;
+      }
+      setQuotaError(res?.error || 'QUOTA_UNAVAILABLE');
+      return res;
+    } catch {
+      setQuotaError('QUOTA_UNAVAILABLE');
+      return null;
+    }
   }, []);
+
+  const openSettings = useCallback(
+    (reason = 'manual') => {
+      setSettingsReason(reason === 'exhausted' ? 'exhausted' : 'manual');
+      setShowSettings(true);
+      refreshQuota();
+    },
+    [refreshQuota]
+  );
 
   const getAuthToken = useCallback(async () => {
     const u = userRef.current;
@@ -109,6 +138,7 @@ export default function App() {
         setProgressMap({});
         setSessions([]);
         setQuota(null);
+        setQuotaError('');
         setEditingProfile(false);
         return;
       }
@@ -129,12 +159,7 @@ export default function App() {
       }
 
       // Fetch server-enforced 30 lifetime free voice turns quota (NO localStorage enforcement!)
-      u.getIdToken()
-        .then((tok) => fetchServerQuota(tok))
-        .then((q) => {
-          if (q) setQuota(q);
-        })
-        .catch(() => {});
+      refreshQuota(u);
 
       unsubProgress = subscribePhraseProgress(
         u.uid,
@@ -157,7 +182,7 @@ export default function App() {
       unsubProgress?.();
       unsubSessions?.();
     };
-  }, []);
+  }, [refreshQuota]);
 
   const handleSaveGeminiKey = (newKey) => {
     setGeminiKey(newKey);
@@ -234,9 +259,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#FBF9F4] flex flex-col">
-      {/* Top App Bar */}
-      <header className="sticky top-0 z-30 bg-[#FBF9F4]/92 backdrop-blur-md border-b border-[#E6E0D3]">
-        <div className="max-w-4xl mx-auto px-4 h-15 flex items-center justify-between">
+      {/* Top App Bar (fixed so scroll never clips sticky backdrop layers) */}
+      <header className="fixed top-0 left-0 right-0 z-30 bg-[#FBF9F4]/95 backdrop-blur-md border-b border-[#E6E0D3]">
+        <div className="max-w-4xl mx-auto px-4 h-[60px] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-[#0D5B4B] flex items-center justify-center">
               <Mic className="w-4 h-4 text-white" />
@@ -282,7 +307,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-4xl mx-auto w-full px-4 pt-4 pb-24 sm:pb-8">
+      <main className="flex-1 max-w-4xl mx-auto w-full px-4 pt-[76px] pb-24 sm:pb-8">
         {activeTab === 'teacher' && (
           <VoiceTeacherView
             user={user}
@@ -293,7 +318,11 @@ export default function App() {
             onProfileUpdate={setProfile}
             geminiKey={geminiKey}
             quota={quota}
-            onQuotaUpdate={setQuota}
+            quotaError={quotaError}
+            onQuotaUpdate={(nextQ) => {
+              setQuota(nextQ);
+              if (nextQ) setQuotaError('');
+            }}
             voiceAdapter={voiceAdapter}
             spaceId={activeSpaceId}
             showLatencyHud={showLatencyHud}
@@ -367,6 +396,8 @@ export default function App() {
         <SettingsModal
           geminiKey={geminiKey}
           quota={quota}
+          quotaError={quotaError}
+          onRefreshQuota={refreshQuota}
           reason={settingsReason}
           showLatencyHud={showLatencyHud}
           onToggleLatencyHud={handleToggleLatencyHud}
