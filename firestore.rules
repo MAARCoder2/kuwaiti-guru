@@ -127,179 +127,107 @@ service cloud.firestore {
       return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
     }
 
-    function isValidStrList3(lst, maxLen) {
-      return lst is list && lst.size() <= 3
-        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
-        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
-        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen));
-    }
-
-    function isValidStrList4(lst, maxLen) {
-      return lst is list && lst.size() <= 4
-        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
-        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
-        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen))
-        && (lst.size() <= 3 || (lst[3] is string && lst[3].size() <= maxLen));
-    }
-
-    function isValidStrList6(lst, maxLen) {
-      return lst is list && lst.size() <= 6
-        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
-        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
-        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen))
-        && (lst.size() <= 3 || (lst[3] is string && lst[3].size() <= maxLen))
-        && (lst.size() <= 4 || (lst[4] is string && lst[4].size() <= maxLen))
-        && (lst.size() <= 5 || (lst[5] is string && lst[5].size() <= maxLen));
-    }
-
-    function isValidStrList8(lst, maxLen) {
-      return lst is list && lst.size() <= 8
-        && (lst.size() <= 0 || (lst[0] is string && lst[0].size() <= maxLen))
-        && (lst.size() <= 1 || (lst[1] is string && lst[1].size() <= maxLen))
-        && (lst.size() <= 2 || (lst[2] is string && lst[2].size() <= maxLen))
-        && (lst.size() <= 3 || (lst[3] is string && lst[3].size() <= maxLen))
-        && (lst.size() <= 4 || (lst[4] is string && lst[4].size() <= maxLen))
-        && (lst.size() <= 5 || (lst[5] is string && lst[5].size() <= maxLen))
-        && (lst.size() <= 6 || (lst[6] is string && lst[6].size() <= maxLen))
-        && (lst.size() <= 7 || (lst[7] is string && lst[7].size() <= maxLen));
-    }
-
     function isValidLearnerHarness(h) {
       return h is map
         && h.keys().hasOnly([
           'weakSounds', 'masteredPatterns', 'learningStyleNotes',
           'nextSessionFocus', 'personalGuardrails', 'updatedAt'
         ])
-        && (!('weakSounds' in h) || isValidStrList6(h.weakSounds, 80))
-        && (!('masteredPatterns' in h) || isValidStrList8(h.masteredPatterns, 80))
-        && isOptString(h, 'learningStyleNotes', 200)
-        && isOptString(h, 'nextSessionFocus', 200)
-        && (!('personalGuardrails' in h) || isValidStrList4(h.personalGuardrails, 120))
-        && isOptNumber(h, 'updatedAt', 0, 9999999999999);
+        && (!('weakSounds' in h) || (h.weakSounds is list && h.weakSounds.size() <= 6 && (h.weakSounds.size() == 0 || h.weakSounds[0] is string) && h.weakSounds.join('').size() <= 480))
+        && (!('masteredPatterns' in h) || (h.masteredPatterns is list && h.masteredPatterns.size() <= 8 && (h.masteredPatterns.size() == 0 || h.masteredPatterns[0] is string) && h.masteredPatterns.join('').size() <= 640))
+        && (!('learningStyleNotes' in h) || (h.learningStyleNotes is string && h.learningStyleNotes.size() <= 200))
+        && (!('nextSessionFocus' in h) || (h.nextSessionFocus is string && h.nextSessionFocus.size() <= 200))
+        && (!('personalGuardrails' in h) || (h.personalGuardrails is list && h.personalGuardrails.size() <= 4 && (h.personalGuardrails.size() == 0 || h.personalGuardrails[0] is string) && h.personalGuardrails.join('').size() <= 480))
+        && (!('updatedAt' in h) || (h.updatedAt is number && h.updatedAt >= 0 && h.updatedAt <= 9999999999999));
     }
 
     function isValidSpaceKey(k) {
-      return k is string
-        && k.size() >= 1
-        && k.size() <= 40
-        && k.matches("^[a-z0-9][a-z0-9_-]*$");
+      return k is string && k.size() <= 40 && k.matches("^[a-z0-9][a-z0-9_-]*$");
     }
 
-    function isValidSpaceEntry(entry) {
-      return entry is map
-        && entry.keys().hasOnly([
+    function isValidSpaceEntry(e, topHarness) {
+      return e is map
+        && e.keys().hasOnly([
           'learnerHarness', 'teacherMemorySummary', 'recentCorrections',
           'unresolvedQuestions', 'currentDay', 'confidenceScore', 'updatedAt'
         ])
-        && (!('learnerHarness' in entry) || isValidLearnerHarness(entry.learnerHarness))
-        && isOptString(entry, 'teacherMemorySummary', 260)
-        && (!('recentCorrections' in entry) || isValidStrList4(entry.recentCorrections, 180))
-        && (!('unresolvedQuestions' in entry) || isValidStrList3(entry.unresolvedQuestions, 180))
-        && isOptInt(entry, 'currentDay', 1, 30)
-        && isOptNumber(entry, 'confidenceScore', 0, 100)
-        && isOptNumber(entry, 'updatedAt', 0, 9999999999999);
+        && (!('learnerHarness' in e)
+          || (topHarness != null && e.learnerHarness == topHarness)
+          || isValidLearnerHarness(e.learnerHarness))
+        && (!('teacherMemorySummary' in e) || (e.teacherMemorySummary is string && e.teacherMemorySummary.size() <= 260))
+        && (!('recentCorrections' in e) || (e.recentCorrections is list && e.recentCorrections.size() <= 4 && e.recentCorrections.join('').size() <= 720))
+        && (!('unresolvedQuestions' in e) || (e.unresolvedQuestions is list && e.unresolvedQuestions.size() <= 3 && e.unresolvedQuestions.join('').size() <= 540))
+        && (!('currentDay' in e) || (e.currentDay is int && e.currentDay >= 1 && e.currentDay <= 30))
+        && (!('confidenceScore' in e) || (e.confidenceScore is number && e.confidenceScore >= 0 && e.confidenceScore <= 100))
+        && (!('updatedAt' in e) || (e.updatedAt is number && e.updatedAt >= 0 && e.updatedAt <= 9999999999999));
     }
 
-    function isValidSpaceEntryOnUpdate(entry, prevEntry) {
-      return entry is map
-        && entry.keys().hasOnly([
-          'learnerHarness', 'teacherMemorySummary', 'recentCorrections',
-          'unresolvedQuestions', 'currentDay', 'confidenceScore', 'updatedAt'
-        ])
-        && (!('learnerHarness' in entry)
-          || ('learnerHarness' in prevEntry && entry.learnerHarness == prevEntry.learnerHarness)
-          || isValidLearnerHarness(entry.learnerHarness))
-        && isOptString(entry, 'teacherMemorySummary', 260)
-        && (!('recentCorrections' in entry)
-          || ('recentCorrections' in prevEntry && entry.recentCorrections == prevEntry.recentCorrections)
-          || isValidStrList4(entry.recentCorrections, 180))
-        && (!('unresolvedQuestions' in entry)
-          || ('unresolvedQuestions' in prevEntry && entry.unresolvedQuestions == prevEntry.unresolvedQuestions)
-          || isValidStrList3(entry.unresolvedQuestions, 180))
-        && isOptInt(entry, 'currentDay', 1, 30)
-        && isOptNumber(entry, 'confidenceScore', 0, 100)
-        && isOptNumber(entry, 'updatedAt', 0, 9999999999999);
+    function isValidSpaceSlot(spaces, keys, n, idx, topHarness) {
+      return n <= idx
+        || (isValidSpaceKey(keys[idx]) && isValidSpaceEntry(spaces[keys[idx]], topHarness));
     }
 
-    function isOptValidSpaceAt(spaces, keys, idx) {
-      return keys.size() <= idx
-        || (isValidSpaceKey(keys[idx]) && isValidSpaceEntry(spaces[keys[idx]]));
-    }
-
-    function isValidSpacesEntries(spaces, keys) {
-      return isOptValidSpaceAt(spaces, keys, 0)
-        && isOptValidSpaceAt(spaces, keys, 1)
-        && isOptValidSpaceAt(spaces, keys, 2)
-        && isOptValidSpaceAt(spaces, keys, 3)
-        && isOptValidSpaceAt(spaces, keys, 4)
-        && isOptValidSpaceAt(spaces, keys, 5);
-    }
-
-    function isValidSpacesMap(spaces) {
+    function isValidSpacesMap(spaces, topHarness) {
+      let keys = spaces.keys();
+      let n = keys.size();
       return spaces is map
-        && spaces.size() <= 6
-        && isValidSpacesEntries(spaces, spaces.keys());
+        && n <= 6
+        && isValidSpaceSlot(spaces, keys, n, 0, topHarness)
+        && isValidSpaceSlot(spaces, keys, n, 1, topHarness)
+        && isValidSpaceSlot(spaces, keys, n, 2, topHarness)
+        && isValidSpaceSlot(spaces, keys, n, 3, topHarness)
+        && isValidSpaceSlot(spaces, keys, n, 4, topHarness)
+        && isValidSpaceSlot(spaces, keys, n, 5, topHarness);
     }
 
-    function isOptValidChangedSpaceAt(spaces, prevSpaces, keys, idx) {
-      return keys.size() <= idx
-        || (keys[idx] in prevSpaces && spaces[keys[idx]] == prevSpaces[keys[idx]])
-        || (isValidSpaceKey(keys[idx])
-          && ((keys[idx] in prevSpaces && prevSpaces[keys[idx]] is map
-              && isValidSpaceEntryOnUpdate(spaces[keys[idx]], prevSpaces[keys[idx]]))
-            || (!(keys[idx] in prevSpaces && prevSpaces[keys[idx]] is map)
-              && isValidSpaceEntry(spaces[keys[idx]]))));
-    }
-
-    function isValidSpacesMapOnUpdate(spaces, prevSpaces, keys) {
+    function isValidSpacesMapOnUpdate(spaces, prevSpaces, topHarness) {
+      let changed = spaces.diff(prevSpaces).affectedKeys();
+      let keys = spaces.keys();
+      let n = keys.size();
       return spaces is map
-        && spaces.size() <= 6
-        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 0)
-        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 1)
-        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 2)
-        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 3)
-        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 4)
-        && isOptValidChangedSpaceAt(spaces, prevSpaces, keys, 5);
+        && n <= 6
+        && (n < 1 || !(keys[0] in changed) || (isValidSpaceKey(keys[0]) && isValidSpaceEntry(spaces[keys[0]], topHarness)))
+        && (n < 2 || !(keys[1] in changed) || (isValidSpaceKey(keys[1]) && isValidSpaceEntry(spaces[keys[1]], topHarness)))
+        && (n < 3 || !(keys[2] in changed) || (isValidSpaceKey(keys[2]) && isValidSpaceEntry(spaces[keys[2]], topHarness)))
+        && (n < 4 || !(keys[3] in changed) || (isValidSpaceKey(keys[3]) && isValidSpaceEntry(spaces[keys[3]], topHarness)))
+        && (n < 5 || !(keys[4] in changed) || (isValidSpaceKey(keys[4]) && isValidSpaceEntry(spaces[keys[4]], topHarness)))
+        && (n < 6 || !(keys[5] in changed) || (isValidSpaceKey(keys[5]) && isValidSpaceEntry(spaces[keys[5]], topHarness)));
     }
 
     function isValidSpacesUpdate(nextData, prevData) {
+      let topH = ('learnerHarness' in nextData) ? nextData.learnerHarness : null;
       return !('spaces' in nextData)
-        || !nextData.diff(prevData).affectedKeys().hasAny(['spaces'])
-        || (!('spaces' in prevData) && isValidSpacesMap(nextData.spaces))
-        || (('spaces' in prevData) && prevData.spaces is map && isValidSpacesMapOnUpdate(nextData.spaces, prevData.spaces, nextData.spaces.keys()));
+        || (!('spaces' in prevData) && isValidSpacesMap(nextData.spaces, topH))
+        || (('spaces' in prevData) && prevData.spaces is map && isValidSpacesMapOnUpdate(nextData.spaces, prevData.spaces, topH));
     }
 
     function isValidWordBreakdownItem(item) {
       return item is map
         && item.keys().hasOnly(['ar', 'arPlain', 'bn', 'meaning'])
-        && isOptString(item, 'ar', 60)
-        && isOptString(item, 'arPlain', 60)
-        && isOptString(item, 'bn', 60)
-        && isOptString(item, 'meaning', 80);
-    }
-
-    function isOptValidWordBreakdownAt(lst, idx) {
-      return lst.size() <= idx || isValidWordBreakdownItem(lst[idx]);
+        && (!('ar' in item) || (item.ar is string && item.ar.size() <= 60))
+        && (!('arPlain' in item) || (item.arPlain is string && item.arPlain.size() <= 60))
+        && (!('bn' in item) || (item.bn is string && item.bn.size() <= 60))
+        && (!('meaning' in item) || (item.meaning is string && item.meaning.size() <= 80));
     }
 
     function isValidWordBreakdown(lst) {
-      return lst is list
-        && lst.size() <= 10
-        && isOptValidWordBreakdownAt(lst, 0)
-        && isOptValidWordBreakdownAt(lst, 1)
-        && isOptValidWordBreakdownAt(lst, 2)
-        && isOptValidWordBreakdownAt(lst, 3)
-        && isOptValidWordBreakdownAt(lst, 4)
-        && isOptValidWordBreakdownAt(lst, 5)
-        && isOptValidWordBreakdownAt(lst, 6)
-        && isOptValidWordBreakdownAt(lst, 7)
-        && isOptValidWordBreakdownAt(lst, 8)
-        && isOptValidWordBreakdownAt(lst, 9);
+      let n = lst.size();
+      return lst is list && n <= 10
+        && (n < 1 || isValidWordBreakdownItem(lst[0]))
+        && (n < 2 || isValidWordBreakdownItem(lst[1]))
+        && (n < 3 || isValidWordBreakdownItem(lst[2]))
+        && (n < 4 || isValidWordBreakdownItem(lst[3]))
+        && (n < 5 || isValidWordBreakdownItem(lst[4]))
+        && (n < 6 || isValidWordBreakdownItem(lst[5]))
+        && (n < 7 || isValidWordBreakdownItem(lst[6]))
+        && (n < 8 || isValidWordBreakdownItem(lst[7]))
+        && (n < 9 || isValidWordBreakdownItem(lst[8]))
+        && (n < 10 || isValidWordBreakdownItem(lst[9]));
     }
 
-    function isValidLearnerProfile(data) {
-      return data.keys().hasAll(['ownerId', 'onboardingCompleted', 'currentDay', 'dailyMinutes'])
-        && data.keys().hasOnly([
+    function isValidProfileCore(d) {
+      return d.keys().hasAll(['ownerId', 'onboardingCompleted', 'currentDay', 'dailyMinutes'])
+        && d.keys().hasOnly([
           'ownerId', 'displayName', 'email', 'onboardingCompleted',
           'daysUntilTravel', 'dailyMinutes', 'preferredTimeSlot',
           'arabicLevel', 'knownLanguages', 'focusScenarios',
@@ -311,37 +239,97 @@ service cloud.firestore {
           'teacherMemorySummary', 'recentCorrections', 'unresolvedQuestions',
           'spaces', 'createdAt', 'updatedAt'
         ])
-        && data.ownerId is string && data.ownerId.size() <= 128
-        && data.onboardingCompleted is bool
-        && data.currentDay is int && data.currentDay >= 1 && data.currentDay <= 30
-        && data.dailyMinutes is int && data.dailyMinutes >= 5 && data.dailyMinutes <= 180
-        && isOptString(data, 'displayName', 80)
-        && (!('email' in data) || data.email == '' || isValidEmail(data.email))
-        && isOptInt(data, 'daysUntilTravel', 0, 365)
-        && (!('preferredTimeSlot' in data) || data.preferredTimeSlot in ['morning', 'afternoon', 'evening', 'night'])
-        && (!('arabicLevel' in data) || data.arabicLevel in ['none', 'quran_reader', 'basic_words'])
-        && isOptList(data, 'knownLanguages', 10)
-        && isOptList(data, 'focusScenarios', 15)
-        && (!('teacherStyle' in data) || data.teacherStyle in ['gentle', 'structured', 'strict_revision'])
-        && (!('speechSpeed' in data) || data.speechSpeed in ['slow', 'normal', 'natural'])
-        && (!('voiceComfort' in data) || data.voiceComfort in ['voice_first', 'listen_then_speak', 'text_friendly'])
-        && isOptString(data, 'mainChallenge', 80)
-        && isOptString(data, 'workContext', 200)
-        && isOptNumber(data, 'totalPracticeMinutes', 0, 100000)
-        && isOptInt(data, 'streakDays', 0, 5000)
-        && isOptString(data, 'lastStudyDate', 20)
-        && isOptNumber(data, 'confidenceScore', 0, 100)
-        && isOptString(data, 'teacherMemory', 600)
-        && (!('learnerHarness' in data) || isValidLearnerHarness(data.learnerHarness))
-        && isOptString(data, 'nativeLang', 16)
-        && isOptString(data, 'targetLang', 24)
-        && (!('activeSpaceId' in data) || isValidSpaceKey(data.activeSpaceId))
-        && isOptString(data, 'teacherMemorySummary', 260)
-        && (!('recentCorrections' in data) || isValidStrList4(data.recentCorrections, 180))
-        && (!('unresolvedQuestions' in data) || isValidStrList3(data.unresolvedQuestions, 180))
-        && (!('spaces' in data) || (data.spaces is map && data.spaces.size() <= 6))
-        && isOptNumber(data, 'createdAt', 0, 9999999999999)
-        && isOptNumber(data, 'updatedAt', 0, 9999999999999);
+        && d.ownerId is string && d.ownerId.size() <= 128
+        && d.onboardingCompleted is bool
+        && d.currentDay is int && d.currentDay >= 1 && d.currentDay <= 30
+        && d.dailyMinutes is int && d.dailyMinutes >= 5 && d.dailyMinutes <= 180
+        && (!('displayName' in d) || (d.displayName is string && d.displayName.size() <= 80))
+        && (!('email' in d) || d.email == '' || isValidEmail(d.email))
+        && (!('daysUntilTravel' in d) || (d.daysUntilTravel is int && d.daysUntilTravel >= 0 && d.daysUntilTravel <= 365))
+        && (!('preferredTimeSlot' in d) || d.preferredTimeSlot in ['morning', 'afternoon', 'evening', 'night'])
+        && (!('arabicLevel' in d) || d.arabicLevel in ['none', 'quran_reader', 'basic_words'])
+        && (!('knownLanguages' in d) || (d.knownLanguages is list && d.knownLanguages.size() <= 10))
+        && (!('focusScenarios' in d) || (d.focusScenarios is list && d.focusScenarios.size() <= 15))
+        && (!('teacherStyle' in d) || d.teacherStyle in ['gentle', 'structured', 'strict_revision'])
+        && (!('speechSpeed' in d) || d.speechSpeed in ['slow', 'normal', 'natural'])
+        && (!('voiceComfort' in d) || d.voiceComfort in ['voice_first', 'listen_then_speak', 'text_friendly'])
+        && (!('mainChallenge' in d) || (d.mainChallenge is string && d.mainChallenge.size() <= 80))
+        && (!('workContext' in d) || (d.workContext is string && d.workContext.size() <= 200));
+    }
+
+    function isValidProfileMeta(d) {
+      return (!('totalPracticeMinutes' in d) || (d.totalPracticeMinutes is number && d.totalPracticeMinutes >= 0 && d.totalPracticeMinutes <= 100000))
+        && (!('streakDays' in d) || (d.streakDays is int && d.streakDays >= 0 && d.streakDays <= 5000))
+        && (!('lastStudyDate' in d) || (d.lastStudyDate is string && d.lastStudyDate.size() <= 20))
+        && (!('confidenceScore' in d) || (d.confidenceScore is number && d.confidenceScore >= 0 && d.confidenceScore <= 100))
+        && (!('teacherMemory' in d) || (d.teacherMemory is string && d.teacherMemory.size() <= 600))
+        && (!('learnerHarness' in d) || isValidLearnerHarness(d.learnerHarness))
+        && (!('nativeLang' in d) || (d.nativeLang is string && d.nativeLang.size() <= 16))
+        && (!('targetLang' in d) || (d.targetLang is string && d.targetLang.size() <= 24))
+        && (!('activeSpaceId' in d) || isValidSpaceKey(d.activeSpaceId))
+        && (!('teacherMemorySummary' in d) || (d.teacherMemorySummary is string && d.teacherMemorySummary.size() <= 260))
+        && (!('recentCorrections' in d) || (d.recentCorrections is list && d.recentCorrections.size() <= 4 && (d.recentCorrections.size() == 0 || d.recentCorrections[0] is string) && d.recentCorrections.join('').size() <= 720))
+        && (!('unresolvedQuestions' in d) || (d.unresolvedQuestions is list && d.unresolvedQuestions.size() <= 3 && (d.unresolvedQuestions.size() == 0 || d.unresolvedQuestions[0] is string) && d.unresolvedQuestions.join('').size() <= 540))
+        && (!('spaces' in d) || (d.spaces is map && d.spaces.size() <= 6))
+        && (!('createdAt' in d) || (d.createdAt is number && d.createdAt >= 0 && d.createdAt <= 9999999999999))
+        && (!('updatedAt' in d) || (d.updatedAt is number && d.updatedAt >= 0 && d.updatedAt <= 9999999999999));
+    }
+
+    function isValidLearnerProfile(d) {
+      return isValidProfileCore(d) && isValidProfileMeta(d);
+    }
+
+    function isValidProfileChangedCore(d, c) {
+      return c.hasOnly([
+          'displayName', 'email', 'onboardingCompleted',
+          'daysUntilTravel', 'dailyMinutes', 'preferredTimeSlot',
+          'arabicLevel', 'knownLanguages', 'focusScenarios',
+          'teacherStyle', 'speechSpeed', 'voiceComfort',
+          'mainChallenge', 'workContext', 'currentDay',
+          'totalPracticeMinutes', 'streakDays', 'lastStudyDate',
+          'confidenceScore', 'teacherMemory', 'learnerHarness',
+          'nativeLang', 'targetLang', 'activeSpaceId',
+          'teacherMemorySummary', 'recentCorrections', 'unresolvedQuestions',
+          'spaces', 'updatedAt'
+        ])
+        && (!('onboardingCompleted' in c) || d.onboardingCompleted is bool)
+        && (!('currentDay' in c) || (d.currentDay is int && d.currentDay >= 1 && d.currentDay <= 30))
+        && (!('dailyMinutes' in c) || (d.dailyMinutes is int && d.dailyMinutes >= 5 && d.dailyMinutes <= 180))
+        && (!('displayName' in c) || (d.displayName is string && d.displayName.size() <= 80))
+        && (!('email' in c) || d.email == '' || isValidEmail(d.email))
+        && (!('daysUntilTravel' in c) || (d.daysUntilTravel is int && d.daysUntilTravel >= 0 && d.daysUntilTravel <= 365))
+        && (!('preferredTimeSlot' in c) || d.preferredTimeSlot in ['morning', 'afternoon', 'evening', 'night'])
+        && (!('arabicLevel' in c) || d.arabicLevel in ['none', 'quran_reader', 'basic_words'])
+        && (!('knownLanguages' in c) || (d.knownLanguages is list && d.knownLanguages.size() <= 10))
+        && (!('focusScenarios' in c) || (d.focusScenarios is list && d.focusScenarios.size() <= 15))
+        && (!('teacherStyle' in c) || d.teacherStyle in ['gentle', 'structured', 'strict_revision'])
+        && (!('speechSpeed' in c) || d.speechSpeed in ['slow', 'normal', 'natural'])
+        && (!('voiceComfort' in c) || d.voiceComfort in ['voice_first', 'listen_then_speak', 'text_friendly'])
+        && (!('mainChallenge' in c) || (d.mainChallenge is string && d.mainChallenge.size() <= 80))
+        && (!('workContext' in c) || (d.workContext is string && d.workContext.size() <= 200));
+    }
+
+    function isValidProfileChangedMeta(d, c) {
+      return (!('totalPracticeMinutes' in c) || (d.totalPracticeMinutes is number && d.totalPracticeMinutes >= 0 && d.totalPracticeMinutes <= 100000))
+        && (!('streakDays' in c) || (d.streakDays is int && d.streakDays >= 0 && d.streakDays <= 5000))
+        && (!('lastStudyDate' in c) || (d.lastStudyDate is string && d.lastStudyDate.size() <= 20))
+        && (!('confidenceScore' in c) || (d.confidenceScore is number && d.confidenceScore >= 0 && d.confidenceScore <= 100))
+        && (!('teacherMemory' in c) || (d.teacherMemory is string && d.teacherMemory.size() <= 600))
+        && (!('learnerHarness' in c) || isValidLearnerHarness(d.learnerHarness))
+        && (!('nativeLang' in c) || (d.nativeLang is string && d.nativeLang.size() <= 16))
+        && (!('targetLang' in c) || (d.targetLang is string && d.targetLang.size() <= 24))
+        && (!('activeSpaceId' in c) || isValidSpaceKey(d.activeSpaceId))
+        && (!('teacherMemorySummary' in c) || (d.teacherMemorySummary is string && d.teacherMemorySummary.size() <= 260))
+        && (!('recentCorrections' in c) || (d.recentCorrections is list && d.recentCorrections.size() <= 4 && (d.recentCorrections.size() == 0 || d.recentCorrections[0] is string) && d.recentCorrections.join('').size() <= 720))
+        && (!('unresolvedQuestions' in c) || (d.unresolvedQuestions is list && d.unresolvedQuestions.size() <= 3 && (d.unresolvedQuestions.size() == 0 || d.unresolvedQuestions[0] is string) && d.unresolvedQuestions.join('').size() <= 540))
+        && (!('updatedAt' in c) || (d.updatedAt is number && d.updatedAt >= 0 && d.updatedAt <= 9999999999999));
+    }
+
+    function isValidProfileUpdate(nextData, prevData) {
+      let c = nextData.diff(prevData).affectedKeys();
+      return isValidProfileChangedCore(nextData, c)
+        && isValidProfileChangedMeta(nextData, c)
+        && (!('spaces' in c) || isValidSpacesUpdate(nextData, prevData));
     }
 
     function isValidPhraseProgress(data) {
@@ -417,11 +405,9 @@ service cloud.firestore {
       allow create: if isOwner(uid)
         && request.resource.data.ownerId == uid
         && isValidLearnerProfile(request.resource.data)
-        && (!('spaces' in request.resource.data) || isValidSpacesMap(request.resource.data.spaces));
+        && (!('spaces' in request.resource.data) || isValidSpacesMap(request.resource.data.spaces, ('learnerHarness' in request.resource.data) ? request.resource.data.learnerHarness : null));
       allow update: if isOwner(uid)
-        && isValidLearnerProfile(request.resource.data)
-        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
-        && isValidSpacesUpdate(request.resource.data, resource.data);
+        && isValidProfileUpdate(request.resource.data, resource.data);
     }
 
     match /phraseProgress/{progressId} {
