@@ -94,6 +94,7 @@ export function createCascadeVoiceAdapter({
       mode = 'voice_lesson',
       speedMode,
       recentTurns = [],
+      signal = null,
     }) {
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const { geminiKey, idToken } = await resolveKeyAndToken();
@@ -104,6 +105,7 @@ export function createCascadeVoiceAdapter({
       if (idToken && !geminiKey) {
         const res = await callServerTeacherChat({
           idToken,
+          signal,
           payload: {
             turnId,
             spaceId: pack.spaceId,
@@ -154,6 +156,17 @@ export function createCascadeVoiceAdapter({
           };
         }
 
+        if (res.audioUnclear) {
+          return {
+            ok: false,
+            audioUnclear: true,
+            errorType: 'audio_unclear',
+            quotaCharged: false,
+            message: res.message || 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।',
+            llmMs,
+          };
+        }
+
         if (res.ok && res.banglaReply) {
           return {
             ...res,
@@ -189,11 +202,23 @@ export function createCascadeVoiceAdapter({
         recentTurns,
         geminiKey,
         spaceId: pack.spaceId,
+        signal,
       });
 
       const llmMs = Math.round(
         data.llmMs || ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
       );
+
+      if (data.errorType === 'audio_unclear' || data.audioUnclear) {
+        return {
+          ...data,
+          ok: false,
+          audioUnclear: true,
+          errorType: 'audio_unclear',
+          via: 'byo',
+          llmMs,
+        };
+      }
 
       return {
         ...data,

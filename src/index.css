@@ -9,7 +9,7 @@
 }
 
 .font-arabic {
-  font-family: 'Noto Naskh Arabic', 'Amiri', serif;
+  font-family: 'Noto Naskh Arabic', 'Noto Sans Arabic', 'Amiri', sans-serif;
   direction: rtl;
   unicode-bidi: isolate;
   line-height: 1.95;

@@ -407,17 +407,6 @@ export default function SettingsModal({
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => onChangeSpeedMode('fast')}
-                      className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
-                        speedMode === 'fast'
-                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
-                          : 'bg-white text-[#4F635E] border-[#D8D1C2]'
-                      }`}
-                    >
-                      সর্বোচ্চ গতি (Fast)
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => onChangeSpeedMode('smart')}
                       className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
                         speedMode === 'smart'
@@ -425,9 +414,23 @@ export default function SettingsModal({
                           : 'bg-white text-[#4F635E] border-[#D8D1C2]'
                       }`}
                     >
-                      স্মার্ট (3.8 Flash)
+                      Smart / Accurate (3.8-flash)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeSpeedMode('fast')}
+                      className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+                        speedMode === 'fast'
+                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                          : 'bg-white text-[#4F635E] border-[#D8D1C2]'
+                      }`}
+                    >
+                      Ultra-Fast (3.5-lite)
                     </button>
                   </div>
+                  <p className="text-[10px] text-[#4F635E]">
+                    মিশ্র বাংলা+আরবি ভয়েসের জন্য <span className="font-semibold">3.8-flash</span> স্বয়ংক্রিয়ভাবে অগ্রাধিকার পায়।
+                  </p>
                 </div>
               )}
 

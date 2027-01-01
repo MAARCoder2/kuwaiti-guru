@@ -40,11 +40,12 @@ export async function fetchServerQuota(idToken) {
   }
 }
 
-export async function callServerTeacherChat({ idToken, geminiKey = '', payload }) {
+export async function callServerTeacherChat({ idToken, geminiKey = '', payload, signal = null }) {
   const resp = await fetch('/api/teacher/chat', {
     method: 'POST',
     headers: await buildHeaders({ idToken, geminiKey }),
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   const data = await resp.json().catch(() => ({}));
   if (resp.status === 402 || data?.error === 'FREE_QUOTA_EXHAUSTED') {
@@ -58,6 +59,16 @@ export async function callServerTeacherChat({ idToken, geminiKey = '', payload }
         remaining: 0,
       },
       error: 'FREE_QUOTA_EXHAUSTED',
+    };
+  }
+  if (resp.status === 422 || data?.error === 'AUDIO_UNCLEAR') {
+    return {
+      ok: false,
+      audioUnclear: true,
+      status: 422,
+      quotaCharged: false,
+      message: data?.message || 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।',
+      error: 'AUDIO_UNCLEAR',
     };
   }
   if (!resp.ok) {

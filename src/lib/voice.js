@@ -1096,6 +1096,7 @@ export function isAudioRecordingSupported() {
  */
 export function createAudioRecorder({
   onLevel,
+  onRecorderStart,
   onMaxDuration,
   onError,
   maxDurationMs = 25000,
@@ -1107,8 +1108,10 @@ export function createAudioRecorder({
   let mediaRecorder = null;
   let rafId = 0;
   let maxTimer = null;
+  let onStartTimer = null;
   let chunks = [];
   let startedAt = 0;
+  let hasStarted = false;
   let hasSpoken = false;
   let released = false;
   let chosenMimeType = '';
@@ -1118,6 +1121,11 @@ export function createAudioRecorder({
     if (released) return;
     released = true;
 
+    if (onStartTimer) {
+      clearTimeout(onStartTimer);
+      activeMaxTimers.delete(onStartTimer);
+      onStartTimer = null;
+    }
     if (maxTimer) {
       clearTimeout(maxTimer);
       activeMaxTimers.delete(maxTimer);
@@ -1184,7 +1192,7 @@ export function createAudioRecorder({
     // If cancelled externally while awaiting getUserMedia, release immediately!
     if (released) {
       releaseHardware();
-      return;
+      return { started: false, startedAt: 0 };
     }
 
     chosenMimeType = pickBestAudioMimeType();
@@ -1207,7 +1215,8 @@ export function createAudioRecorder({
 
     chunks = [];
     hasSpoken = false;
-    startedAt = Date.now();
+    hasStarted = false;
+    startedAt = 0;
 
     mediaRecorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) {
@@ -1260,7 +1269,48 @@ export function createAudioRecorder({
     }, maxDurationMs);
     activeMaxTimers.add(maxTimer);
 
-    mediaRecorder.start(200);
+    // Wait strictly for mediaRecorder.onstart so UI says "শুনছি — এখন বলুন!" only once audio is actually capturing!
+    await new Promise((resolve) => {
+      let settled = false;
+      const markStarted = () => {
+        if (settled) return;
+        settled = true;
+        if (onStartTimer) {
+          clearTimeout(onStartTimer);
+          activeMaxTimers.delete(onStartTimer);
+          onStartTimer = null;
+        }
+        if (released) {
+          resolve();
+          return;
+        }
+        hasStarted = true;
+        startedAt = Date.now();
+        onRecorderStart?.(startedAt);
+        resolve();
+      };
+
+      mediaRecorder.onstart = markStarted;
+      onStartTimer = setTimeout(markStarted, 1500);
+      activeMaxTimers.add(onStartTimer);
+
+      try {
+        // Tighter 100ms chunks capture early syllables cleanly on Android Chrome
+        mediaRecorder.start(100);
+      } catch (err) {
+        if (onStartTimer) {
+          clearTimeout(onStartTimer);
+          activeMaxTimers.delete(onStartTimer);
+          onStartTimer = null;
+        }
+        releaseHardware();
+        onError?.(err);
+        settled = true;
+        resolve();
+      }
+    });
+
+    return { started: hasStarted && !released, startedAt };
   };
 
   const stopAndGetAudio = () => {

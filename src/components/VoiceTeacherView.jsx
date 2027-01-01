@@ -30,9 +30,10 @@ import {
   createAudioRecorder,
   releaseAllMicrophoneResources,
 } from '../lib/voice';
-import { reflectAndUpdateHarness } from '../lib/teacherEngine';
+import { reflectAndUpdateHarness, extractTutorCardFromLiveTurn } from '../lib/teacherEngine';
 import { buildAudioCacheKey } from '../lib/audioCache';
 import { createLiveVoiceAdapter } from '../lib/liveVoiceAdapter';
+import { sanitizeDisplayText } from '../lib/textSafety';
 import { FREE_TURNS_LIMIT } from '../lib/apiClient';
 import {
   generateClientId,
@@ -49,6 +50,7 @@ import {
   truncateUtf8Bytes,
 } from '../lib/store';
 import { AgentModeOverlay } from './AgentModeOverlay';
+import { MixedText } from './MixedText';
 
 function toBnDigits(n) {
   const map = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
@@ -90,7 +92,7 @@ export default function VoiceTeacherView({
 
   // Agent Mode Overlay & Native Audio + Gemini Native TTS
   const [agentOpen, setAgentOpen] = useState(false);
-  const [orbState, setOrbState] = useState('idle'); // 'idle' | 'listening' | 'thinking' | 'speaking'
+  const [orbState, setOrbState] = useState('idle'); // 'idle' | 'arming' | 'listening' | 'thinking' | 'speaking'
   const [micStatus, setMicStatus] = useState('prompt'); // 'prompt' | 'granted' | 'denied' | 'unsupported'
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState('');
@@ -116,8 +118,10 @@ export default function VoiceTeacherView({
 
   const recorderRef = useRef(null);
   const liveAdapterRef = useRef(null);
+  const activeTurnAbortRef = useRef(null);
   const recTimerRef = useRef(null);
   const pressStartedAtRef = useRef(0);
+  const recordingStartedAtRef = useRef(0);
   const holdingRef = useRef(false);
   const tapRecordingRef = useRef(false);
   const finishingRef = useRef(false);
@@ -222,12 +226,23 @@ export default function VoiceTeacherView({
     setLiveMuted(false);
   };
 
+  const abortInflightTurn = () => {
+    if (activeTurnAbortRef.current) {
+      try {
+        activeTurnAbortRef.current.abort();
+      } catch {}
+      activeTurnAbortRef.current = null;
+    }
+  };
+
   // Centralized hard mic release — turns off Android/iOS green mic indicator immediately
   const cancelActiveRecorder = () => {
+    abortInflightTurn();
     stopLiveSession();
     holdingRef.current = false;
     finishingRef.current = false;
     pressStartedAtRef.current = 0;
+    recordingStartedAtRef.current = 0;
     stopRecordingTimer();
     if (recorderRef.current) {
       recorderRef.current.cancel();
@@ -475,11 +490,12 @@ export default function VoiceTeacherView({
 
     const userTurnId = generateClientId('u');
     const assistantTurnId = generateClientId('a');
-    // Context engineering budget: last 4 clean turns only (with interrupted annotations!)
+    // Context engineering budget: last 4 clean turns only (with interrupted annotations + pronunciation!)
     const historyForModel = turnsRef.current.slice(-4).map((t) => ({
       role: t.role,
       banglaText: t.banglaText,
       arabicHarakat: t.arabicHarakat || '',
+      banglaPronunciation: t.banglaPronunciation || '',
       turnStatus: t.turnStatus || 'delivered',
       heardRatio: t.heardRatio,
     }));
@@ -498,6 +514,10 @@ export default function VoiceTeacherView({
       },
     ]);
 
+    abortInflightTurn();
+    const turnAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeTurnAbortRef.current = turnAbort;
+
     try {
       const data = voiceAdapter
         ? await voiceAdapter.sendTurn({
@@ -512,10 +532,25 @@ export default function VoiceTeacherView({
             mode,
             speedMode,
             recentTurns: historyForModel,
+            signal: turnAbort?.signal || null,
           })
         : { ok: false, mode: 'builtin', geminiError: 'VoiceAdapter অনুপস্থিত।' };
 
-      const llmMs = Number(data.llmMs) || Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - turnStartMs);
+      if (activeTurnAbortRef.current === turnAbort) {
+        activeTurnAbortRef.current = null;
+      }
+
+      if (agentCancelledRef.current || turnAbort?.signal?.aborted) {
+        setTurns((prev) => prev.filter((t) => t.id !== userTurnId));
+        setOrbState('idle');
+        return;
+      }
+
+      const llmMs =
+        Number(data.llmMs) ||
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - turnStartMs);
+      const llmModel = data.llmModel || data.model || '';
+      const llmAttempts = Number(data.llmAttempts) || 1;
 
       // Handle server-enforced 30 lifetime free voice turns exhausted
       if (data.quotaExhausted) {
@@ -528,11 +563,28 @@ export default function VoiceTeacherView({
         return;
       }
 
+      // Handle unclear / timestamp-hallucinated audio gently (NO chat pollution, NO quota charged!)
+      if (data.audioUnclear || data.errorType === 'audio_unclear') {
+        setTurns((prev) => prev.filter((t) => t.id !== userTurnId));
+        setAgentNotice(data.message || 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।');
+        setLatencyMetrics({
+          encodeMs,
+          llmMs,
+          firstAudioMs: 0,
+          ttsMs: 0,
+          llmModel,
+          llmAttempts,
+          totalMs: encodeMs + llmMs,
+        });
+        setOrbState('idle');
+        return;
+      }
+
       if (data.quota) {
         onQuotaUpdate?.(data.quota);
       }
 
-      const resolvedTranscript = (data.userTranscript || '').trim() || '🎤 ভয়েস বার্তা';
+      const resolvedTranscript = sanitizeDisplayText((data.userTranscript || '').trim()) || '🎤 ভয়েস বার্তা';
       const finalizedUserTurn = {
         id: userTurnId,
         spaceId: effectiveSpaceId,
@@ -650,7 +702,15 @@ export default function VoiceTeacherView({
       }
 
       if (!autoSpeak) {
-        setLatencyMetrics({ encodeMs, llmMs, firstAudioMs: 0, ttsMs: 0, totalMs: encodeMs + llmMs });
+        setLatencyMetrics({
+          encodeMs,
+          llmMs,
+          firstAudioMs: 0,
+          ttsMs: 0,
+          llmModel,
+          llmAttempts,
+          totalMs: encodeMs + llmMs,
+        });
         setOrbState('idle');
         safeUpdateTurnStatus(assistantTurnId, { turnStatus: 'delivered' });
         return;
@@ -724,6 +784,8 @@ export default function VoiceTeacherView({
               llmMs,
               firstAudioMs: nextFirst,
               ttsMs: nextTts,
+              llmModel,
+              llmAttempts,
               cacheHit: Boolean(cacheHit),
               totalMs: encodeMs + llmMs + nextTts,
             };
@@ -731,7 +793,15 @@ export default function VoiceTeacherView({
         },
         onEnd: markDelivered,
       });
-    } catch {
+    } catch (err) {
+      if (activeTurnAbortRef.current === turnAbort) {
+        activeTurnAbortRef.current = null;
+      }
+      if (agentCancelledRef.current || err?.name === 'AbortError' || turnAbort?.signal?.aborted) {
+        setTurns((prev) => prev.filter((t) => t.id !== userTurnId));
+        setOrbState('idle');
+        return;
+      }
       const errMsg = 'দুঃখিত, এই মুহূর্তে উত্তর আনতে পারিনি। আবার চেষ্টা করো।';
       setTurns((prev) => [
         ...prev.map((t) => (t.id === userTurnId ? { ...t, banglaText: '🎤 ভয়েস বার্তা', turnStatus: 'failed' } : t)),
@@ -748,17 +818,21 @@ export default function VoiceTeacherView({
       setAgentErrorType('api');
       setOrbState('idle');
     } finally {
+      if (activeTurnAbortRef.current === turnAbort) {
+        activeTurnAbortRef.current = null;
+      }
       setSending(false);
     }
   };
 
-  // Finish Press & Hold / Tap -> Release mic IMMEDIATELY -> Guard <350ms -> Soft chime -> Send to Gemini
+  // Finish Press & Hold / Tap -> Release mic IMMEDIATELY -> Guard <650ms / unspoken -> Soft chime -> Send to Gemini
   const finishHoldRecording = async (cancelled = false) => {
-    const startedAt = pressStartedAtRef.current;
-    const holdMs = startedAt ? Date.now() - startedAt : 0;
+    const recStartedAt = recordingStartedAtRef.current;
+    const actualRecMs = recStartedAt ? Date.now() - recStartedAt : 0;
     holdingRef.current = false;
     tapRecordingRef.current = false;
     pressStartedAtRef.current = 0;
+    recordingStartedAtRef.current = 0;
     stopRecordingTimer();
 
     if (finishingRef.current || !recorderRef.current) {
@@ -769,18 +843,19 @@ export default function VoiceTeacherView({
     const activeRecorder = recorderRef.current;
     recorderRef.current = null;
 
+    const shortHint = 'আরেকটু ধরে রেখে বলুন — মাইক চালু হলেই কথা শুরু করুন';
+
     try {
-      if (cancelled || holdMs < 350) {
+      // Released while still arming (before onstart) OR held <650ms after onstart -> abort cleanly with zero error popup!
+      if (cancelled || !recStartedAt || actualRecMs < 650) {
         activeRecorder.cancel();
         releaseAllMicrophoneResources();
         setAudioLevel(undefined);
         if (!agentCancelledRef.current) {
           setOrbState('idle');
-          setAgentNotice(
-            talkMode === 'tap'
-              ? 'কথা বলতে আইকনে ট্যাপ করুন, শেষ হলে আবার ট্যাপ করুন'
-              : 'কথা বলতে বাটনটি চেপে ধরে রাখুন'
-          );
+          if (!cancelled) {
+            setAgentNotice(shortHint);
+          }
         }
         return;
       }
@@ -796,14 +871,11 @@ export default function VoiceTeacherView({
         return;
       }
 
-      const { base64, mimeType, durationMs } = result;
-      if (durationMs < 350 || !base64) {
+      const { base64, mimeType, durationMs, hasSpoken } = result;
+      const effectiveDuration = durationMs || actualRecMs;
+      if (effectiveDuration < 650 || (!hasSpoken && effectiveDuration < 900) || !base64) {
         setOrbState('idle');
-        setAgentNotice(
-          talkMode === 'tap'
-            ? 'কথা বলতে আইকনে ট্যাপ করুন, শেষ হলে আবার ট্যাপ করুন'
-            : 'কথা বলতে বাটনটি চেপে ধরে রাখুন'
-        );
+        setAgentNotice(shortHint);
         return;
       }
 
@@ -885,14 +957,18 @@ export default function VoiceTeacherView({
 
     const persistLivePair = ({ userText, modelText, interrupted = false, heardRatio = 1 }) => {
       const now = Date.now();
+      const cleanUser = sanitizeDisplayText(String(userText || '')).trim();
+      const cleanModel = sanitizeDisplayText(String(modelText || '')).trim();
       const newTurns = [];
-      if (userText) {
+      let assistantTurnObj = null;
+
+      if (cleanUser) {
         const uTurn = {
           id: generateClientId('lu'),
           spaceId: effectiveSpaceId,
           role: 'user',
           dayNumber: activeDay,
-          banglaText: userText.slice(0, 1200),
+          banglaText: cleanUser.slice(0, 1200),
           engineMode: 'user',
           turnStatus: 'delivered',
           createdAt: now,
@@ -900,21 +976,21 @@ export default function VoiceTeacherView({
         newTurns.push(uTurn);
         saveChatTurn(user.uid, uTurn).catch(() => {});
       }
-      if (modelText) {
-        const aTurn = {
+      if (cleanModel) {
+        assistantTurnObj = {
           id: generateClientId('la'),
           spaceId: effectiveSpaceId,
           role: 'assistant',
           dayNumber: activeDay,
-          banglaText: modelText.slice(0, 1400),
-          spokenScript: modelText.slice(0, 560),
+          banglaText: cleanModel.slice(0, 1400),
+          spokenScript: cleanModel.slice(0, 560),
           engineMode: 'gemini',
           turnStatus: interrupted ? 'interrupted' : 'delivered',
           heardRatio: interrupted ? Math.max(0, Math.min(1, Number(heardRatio) || 0)) : 1,
           createdAt: now + 1,
         };
-        newTurns.push(aTurn);
-        saveChatTurn(user.uid, aTurn).catch(() => {});
+        newTurns.push(assistantTurnObj);
+        saveChatTurn(user.uid, assistantTurnObj).catch(() => {});
       }
       if (newTurns.length) {
         setTurns((prev) => [...prev, ...newTurns]);
@@ -923,6 +999,31 @@ export default function VoiceTeacherView({
         if (turnsSinceReflectRef.current >= 3) {
           triggerHarnessReflection(3);
         }
+      }
+
+      // Non-blocking background enrichment for Live Mode Arabic Harakat card + wordBreakdown + replay buttons
+      if (assistantTurnObj && geminiKeyRef.current && /[\u0600-\u06FF]/.test(cleanModel)) {
+        const baseTurn = assistantTurnObj;
+        extractTutorCardFromLiveTurn({
+          apiKey: geminiKeyRef.current,
+          userText: cleanUser,
+          modelText: cleanModel,
+        })
+          .then((card) => {
+            if (!card?.arabicHarakat) return;
+            const enrichedTurn = {
+              ...baseTurn,
+              arabicHarakat: card.arabicHarakat,
+              arabicPlain: card.arabicPlain,
+              banglaPronunciation: card.banglaPronunciation,
+              banglaMeaning: card.banglaMeaning,
+              wordBreakdown: card.wordBreakdown,
+              dialectNote: card.dialectNote,
+            };
+            setTurns((prev) => prev.map((t) => (t.id === baseTurn.id ? enrichedTurn : t)));
+            saveChatTurn(user.uid, enrichedTurn).catch(() => {});
+          })
+          .catch(() => {});
       }
     };
 
@@ -937,8 +1038,8 @@ export default function VoiceTeacherView({
         if (!agentCancelledRef.current) setOrbState(nextState);
       },
       onTranscript: ({ userText, modelText }) => {
-        if (userText) setLiveTranscript(userText);
-        if (modelText) setBanglaSubtitle(modelText);
+        if (userText) setLiveTranscript(sanitizeDisplayText(userText));
+        if (modelText) setBanglaSubtitle(sanitizeDisplayText(modelText));
       },
       onTurnComplete: ({ userText, modelText }) => {
         persistLivePair({ userText, modelText, interrupted: false, heardRatio: 1 });
@@ -1045,25 +1146,34 @@ export default function VoiceTeacherView({
     holdingRef.current = true;
     tapRecordingRef.current = isTap;
     pressStartedAtRef.current = Date.now();
+    recordingStartedAtRef.current = 0;
     setLiveTranscript('');
     setAgentNotice('');
     setAgentError('');
     setAgentErrorType('');
-    setOrbState('listening');
-    startRecordingTimer();
-
-    try {
-      navigator.vibrate?.(15);
-    } catch {}
+    // Show 'arming' while getUserMedia initializes so user doesn't speak too early and clip the opening syllable!
+    setOrbState('arming');
 
     const recorder = createAudioRecorder({
       onLevel: (lvl) => setAudioLevel(lvl),
+      onRecorderStart: (startedAtTs) => {
+        if (agentCancelledRef.current || !holdingRef.current || recorderRef.current !== recorder) {
+          return;
+        }
+        recordingStartedAtRef.current = startedAtTs || Date.now();
+        setOrbState('listening');
+        startRecordingTimer();
+        try {
+          navigator.vibrate?.(20);
+        } catch {}
+      },
       onMaxDuration: () => {
         finishHoldRecording(false);
       },
       onError: (err) => {
         holdingRef.current = false;
         tapRecordingRef.current = false;
+        recordingStartedAtRef.current = 0;
         stopRecordingTimer();
         recorderRef.current = null;
         releaseAllMicrophoneResources();
@@ -1086,9 +1196,17 @@ export default function VoiceTeacherView({
 
     recorderRef.current = recorder;
     try {
-      await recorder.start();
+      const startRes = await recorder.start();
       if (!holdingRef.current && recorderRef.current === recorder) {
         finishHoldRecording(true);
+      } else if (startRes && !startRes.started && recorderRef.current === recorder) {
+        recorderRef.current = null;
+        holdingRef.current = false;
+        tapRecordingRef.current = false;
+        recordingStartedAtRef.current = 0;
+        stopRecordingTimer();
+        releaseAllMicrophoneResources();
+        setOrbState('idle');
       }
     } catch {
       if (recorderRef.current === recorder) {
@@ -1096,6 +1214,7 @@ export default function VoiceTeacherView({
       }
       holdingRef.current = false;
       tapRecordingRef.current = false;
+      recordingStartedAtRef.current = 0;
       stopRecordingTimer();
       releaseAllMicrophoneResources();
       setOrbState('idle');
@@ -1130,8 +1249,8 @@ export default function VoiceTeacherView({
       setOrbState('idle');
       return;
     }
-    if (orbState === 'listening' && (tapRecordingRef.current || recorderRef.current)) {
-      finishHoldRecording(false);
+    if ((orbState === 'listening' || orbState === 'arming') && (tapRecordingRef.current || recorderRef.current)) {
+      finishHoldRecording(orbState === 'arming');
       return;
     }
     beginRecording(true);
@@ -1537,14 +1656,14 @@ export default function VoiceTeacherView({
                     : 'bg-[#F4F0E5] text-[#1A2624] rounded-bl-sm border border-[#E7E0D1]'
                 }`}
               >
-                <p className="whitespace-pre-line">{t.banglaText}</p>
+                <MixedText text={t.banglaText} className="whitespace-pre-line" />
 
                 {/* Kuwaiti Phrase Card inside Tutor Reply */}
                 {t.role === 'assistant' && t.arabicHarakat && (
                   <div className="mt-2.5 p-3 rounded-xl bg-white border border-[#E4DCCC] space-y-2">
                     <div className="text-center">
                       <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
-                        {t.arabicHarakat}
+                        {sanitizeDisplayText(t.arabicHarakat)}
                       </p>
                       {t.banglaPronunciation && (
                         <p className="text-sm font-bold text-[#1A2624] mt-0.5">{t.banglaPronunciation}</p>

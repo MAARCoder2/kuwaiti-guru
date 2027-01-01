@@ -21,6 +21,7 @@ import {
   DEFAULT_TUTOR_VOICE,
   DEFAULT_TTS_STYLE,
 } from './api/_lib/gemini.js';
+import { isHallucinatedTranscript, stripTimestampArtifacts } from './src/lib/textSafety.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -149,6 +150,21 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
     if (!aiResult.ok || !aiResult.banglaReply) {
       const status = aiResult.status === 429 ? 429 : aiResult.status === 401 || aiResult.status === 403 ? 401 : 502;
       return res.status(status).json({ ok: false, error: aiResult.error || 'AI_TEACHER_ERROR' });
+    }
+
+    if (cleanAudio) {
+      const cleanedTranscript = stripTimestampArtifacts(aiResult.userTranscript || '');
+      if (aiResult.audioUnclear === true || isHallucinatedTranscript(aiResult.userTranscript || '') || !cleanedTranscript) {
+        return res.status(422).json({
+          ok: false,
+          error: 'AUDIO_UNCLEAR',
+          quotaCharged: false,
+          message: 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।',
+          llmMs: aiResult.llmMs || 0,
+          llmModel: aiResult.model || '',
+        });
+      }
+      aiResult.userTranscript = cleanedTranscript;
     }
 
     const safeTurnId = String(turnId || `t_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);

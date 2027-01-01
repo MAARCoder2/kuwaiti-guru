@@ -64,10 +64,26 @@ export function float32ToPcm16Base64(float32, inputRate = 16000, targetRate = LI
   return typeof btoa === 'function' ? btoa(binary) : '';
 }
 
+export const LIVE_CUSTOM_VOCABULARY = [
+  'شْلُونَكْ',
+  'شلونك',
+  'وِإِنْتَ',
+  'أنت',
+  'شينو',
+  'شنو',
+  'چم',
+  'أبي',
+  'وين',
+  'وايد',
+  'কুয়েতি',
+  'শ্লোনাক',
+];
+
 export function buildLiveSetupPayload({
   systemPrompt,
   voiceName = 'Charon',
   thinkingLevel = 'MINIMAL',
+  includeCustomVocabulary = true,
 } = {}) {
   const safeVoice = resolveLiveSafeVoice(voiceName);
   const upperThinking = String(thinkingLevel || 'MINIMAL').toUpperCase() === 'LOW' ? 'LOW' : 'MINIMAL';
@@ -87,7 +103,9 @@ export function buildLiveSetupPayload({
           },
         },
       },
-      inputAudioTranscription: {},
+      inputAudioTranscription: includeCustomVocabulary
+        ? { customVocabulary: LIVE_CUSTOM_VOCABULARY }
+        : {},
       outputAudioTranscription: {},
       systemInstruction: {
         parts: [{ text: String(systemPrompt || '').trim() }],
@@ -436,39 +454,57 @@ export function createLiveVoiceAdapter({
       if (!active) return false;
 
       const wsUrl = `${LIVE_WS_BASE}?key=${encodeURIComponent(apiKey)}`;
-      ws = new WebSocket(wsUrl);
+      const openSocket = (includeCustomVocabulary) => {
+        if (!active) return;
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
 
-      ws.onopen = () => {
-        if (!active || !ws) return;
-        const setupPayload = buildLiveSetupPayload({
-          systemPrompt,
-          voiceName,
-          thinkingLevel: 'MINIMAL',
-        });
-        ws.send(JSON.stringify(setupPayload));
+        socket.onopen = () => {
+          if (!active || ws !== socket) return;
+          const setupPayload = buildLiveSetupPayload({
+            systemPrompt,
+            voiceName,
+            thinkingLevel: 'MINIMAL',
+            includeCustomVocabulary,
+          });
+          socket.send(JSON.stringify(setupPayload));
+        };
+
+        socket.onmessage = (ev) => {
+          handleServerMessage(ev.data).catch(() => {});
+        };
+
+        socket.onerror = () => {
+          if (!active || closedByUser || ws !== socket) return;
+          if (includeCustomVocabulary) return; // let onclose attempt 1007 fallback if applicable
+          active = false;
+          cleanupHardware();
+          onError?.('লাইভ মোডে সংযোগ করা যায়নি। API কী ও ইন্টারনেট চেক করুন।', 'api');
+        };
+
+        socket.onclose = (ev) => {
+          if (!active || closedByUser || ws !== socket) return;
+          const reasonText = String(ev?.reason || '').toLowerCase();
+          if (
+            includeCustomVocabulary &&
+            (ev?.code === 1007 || reasonText.includes('customvocabulary') || reasonText.includes('custom_vocabulary'))
+          ) {
+            // Schema-safe fallback: reconnect once immediately without customVocabulary
+            ws = null;
+            openSocket(false);
+            return;
+          }
+          active = false;
+          cleanupHardware();
+          if (ev?.code === 1008) {
+            onTimeout?.('লাইভ সেশন শেষ হয়েছে — আবার চালু করুন।');
+          } else if (ev?.code && ev.code !== 1000) {
+            onError?.(`লাইভ সেশন বন্ধ হয়েছে (কোড ${ev.code})। আবার চেষ্টা করুন।`, 'api');
+          }
+        };
       };
 
-      ws.onmessage = (ev) => {
-        handleServerMessage(ev.data).catch(() => {});
-      };
-
-      ws.onerror = () => {
-        if (!active || closedByUser) return;
-        active = false;
-        cleanupHardware();
-        onError?.('লাইভ মোডে সংযোগ করা যায়নি। API কী ও ইন্টারনেট চেক করুন।', 'api');
-      };
-
-      ws.onclose = (ev) => {
-        if (!active || closedByUser) return;
-        active = false;
-        cleanupHardware();
-        if (ev?.code === 1008) {
-          onTimeout?.('লাইভ সেশন শেষ হয়েছে — আবার চালু করুন।');
-        } else if (ev?.code && ev.code !== 1000) {
-          onError?.(`লাইভ সেশন বন্ধ হয়েছে (কোড ${ev.code})। আবার চেষ্টা করুন।`, 'api');
-        }
-      };
+      openSocket(true);
 
       return true;
     } catch (err) {

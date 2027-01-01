@@ -1,4 +1,11 @@
 import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry.js';
+import {
+  buildHardenedAudioPrompt,
+  fetchWithTimeout,
+  isHallucinatedTranscript,
+  stripTimestampArtifacts,
+  sanitizeDisplayText,
+} from './textSafety.js';
 
 // December 2026 active multimodal models (NO deprecated gemini-2.5-flash / gemini-2.0-flash / gemini-1.5-*)
 export const PREFERRED_MODELS_FAST = [
@@ -308,10 +315,7 @@ export function buildMultiTurnContents(
   }
 
   if (audioBase64) {
-    const audioPrompt =
-      languageFocus === 'ar'
-        ? 'অডিওটি শোনো। userTranscript-এ লেখো ছাত্র কী বলেছে। কুয়েতি বলার চেষ্টা করলে নরমভাবে সংশোধন দাও; নতুন প্রশ্ন করলে সরাসরি উত্তর দাও। শেষে ১টি ছোট প্রশ্ন রাখো।'
-        : 'অডিওটি শোনো (বাংলা/কুয়েতি/মিশ্র)। userTranscript-এ স্পষ্টভাবে লেখো ছাত্র কী বলেছে, সরাসরি সেই প্রশ্নের উত্তর দাও এবং সংক্ষিপ্ত spokenScript দাও।';
+    const audioPrompt = buildHardenedAudioPrompt(recentTurns, languageFocus);
 
     if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
       contents.push({ role: 'model', parts: [{ text: 'জি, শুনছি।' }] });
@@ -444,34 +448,19 @@ function normalizeWordBreakdown(raw) {
     }));
 }
 
-function resolveModelListSync(speedMode = 'fast') {
-  const ordered = speedMode === 'smart' ? PREFERRED_MODELS_SMART : PREFERRED_MODELS_FAST;
-  return ordered;
+export function resolveModelListSync(speedMode = 'fast', hasAudio = false) {
+  // Audio turns prefer gemini-3.8-flash LOW first for mixed Bangla+Arabic accuracy (unless explicitly lite)
+  if (hasAudio && speedMode !== 'lite_audio') {
+    return ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+  }
+  return speedMode === 'smart'
+    ? ['gemini-3.8-flash', 'gemini-3.5-flash-lite']
+    : ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
 }
 
-async function resolveModelList(apiKey, speedMode = 'fast') {
-  const baseOrder = resolveModelListSync(speedMode);
-  const cached = getLS(MODEL_CACHE_KEY);
-  if (cached && !/gemini-2\.|gemini-1\.5/i.test(cached)) {
-    // Keep speedMode's primary model #1 so switching Fast <-> Smart takes effect immediately!
-    const primary = baseOrder[0];
-    if (cached === primary) return baseOrder;
-    return [primary, cached, ...baseOrder.filter((m) => m !== primary && m !== cached)];
-  }
-  try {
-    const discovered = await discoverModels(apiKey);
-    if (!discovered.length) return baseOrder;
-    const ranked = [];
-    for (const pref of baseOrder) {
-      if (discovered.includes(pref)) ranked.push(pref);
-    }
-    for (const m of discovered) {
-      if (!ranked.includes(m)) ranked.push(m);
-    }
-    return ranked.length ? ranked : baseOrder;
-  } catch {
-    return baseOrder;
-  }
+async function resolveModelList(_apiKey, speedMode = 'fast', hasAudio = false) {
+  // Avoid extra discoverModels() RTT and prevent stale MODEL_CACHE_KEY from overriding Fast <-> Smart switches
+  return resolveModelListSync(speedMode, hasAudio);
 }
 
 async function callGeminiConversational({
@@ -483,9 +472,11 @@ async function callGeminiConversational({
   audioMimeType,
   languageFocus,
   speedMode = 'fast',
+  signal = null,
 }) {
   const t0 = nowMs();
-  const modelList = await resolveModelList(apiKey, speedMode);
+  const hasAudio = Boolean(audioBase64);
+  const modelList = (await resolveModelList(apiKey, speedMode, hasAudio)).slice(0, 2);
   const preferMinimal = speedMode !== 'smart';
   const contents = buildMultiTurnContents(recentTurns, userMessage, {
     audioBase64,
@@ -494,46 +485,60 @@ async function callGeminiConversational({
   });
   let lastError = '';
   let lastStatus = 0;
+  let llmAttempts = 0;
 
-  for (const model of modelList.slice(0, 4)) {
+  for (let mIdx = 0; mIdx < modelList.length; mIdx += 1) {
+    const model = modelList[mIdx];
+    const timeoutMs = mIdx === 0 ? 10000 : 8000;
     const thinkingConfig = buildThinkingConfigForModel(model, preferMinimal);
-    const primaryConfig = {
+    let generationConfig = {
       responseMimeType: 'application/json',
       maxOutputTokens: 900,
       ...(thinkingConfig ? { thinkingConfig } : {}),
     };
 
-    const attempts = [
-      { systemInstruction: { parts: [{ text: systemPrompt }] }, contents, generationConfig: primaryConfig },
-      {
+    // Default: 1 primary attempt per model. Only retry once if HTTP 400 explicitly mentions thinking or responseMimeType.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      llmAttempts += 1;
+      const body = {
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents,
-        generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 900 },
-      },
-      { systemInstruction: { parts: [{ text: systemPrompt }] }, contents },
-    ];
-    const uniqueAttempts = thinkingConfig ? attempts : [attempts[0], attempts[2]];
+        generationConfig,
+      };
 
-    for (const body of uniqueAttempts) {
       try {
-        const resp = await fetch(
+        const resp = await fetchWithTimeout(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
           {
             method: 'POST',
             headers: buildGeminiHeaders(apiKey),
             body: JSON.stringify(body),
-          }
+          },
+          timeoutMs,
+          signal
         );
 
         if (!resp.ok) {
           lastStatus = resp.status;
-          const errText = await resp.text().catch(() => '');
-          lastError = formatFriendlyApiError(resp.status, errText);
+          const rawErrText = await resp.text().catch(() => '');
+          lastError = formatFriendlyApiError(resp.status, rawErrText);
           if (resp.status === 404 && model === getLS(MODEL_CACHE_KEY)) {
             setLS(MODEL_CACHE_KEY, '');
           }
-          if (resp.status === 400 && body.generationConfig) continue;
-          if (resp.status === 401 || resp.status === 403) {
+          if (resp.status === 400 && attempt === 0) {
+            const lowerErr = rawErrText.toLowerCase();
+            if (/thinking|thinkinglevel|thinkingconfig/.test(lowerErr) && generationConfig.thinkingConfig) {
+              const { thinkingConfig: _removed, ...rest } = generationConfig;
+              generationConfig = rest;
+              continue;
+            }
+            if (/responsemimetype|json|schema/.test(lowerErr) && generationConfig.responseMimeType) {
+              const { responseMimeType: _removed, ...rest } = generationConfig;
+              generationConfig = rest;
+              continue;
+            }
+          }
+          if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
             throw new Error(lastError);
           }
           break;
@@ -542,51 +547,88 @@ async function callGeminiConversational({
         const data = await resp.json();
         const rawText = extractResponseText(data);
         const parsed = safeParseTutorJson(rawText);
-        if (!parsed || !parsed.banglaReply) continue;
+        if (!parsed || typeof parsed !== 'object') break;
+
+        const audioUnclear = parsed.audioUnclear === true;
+        const rawTranscript = String(parsed.userTranscript || '').slice(0, 400);
+        const cleanTranscript = sanitizeDisplayText(stripTimestampArtifacts(rawTranscript));
+
+        if (hasAudio && (audioUnclear || isHallucinatedTranscript(rawTranscript))) {
+          // If primary wasn't gemini-3.8-flash, retry ONCE on gemini-3.8-flash before giving up
+          if (mIdx === 0 && !model.includes('gemini-3.8-flash') && modelList.length > 1) {
+            break;
+          }
+          return {
+            ok: false,
+            audioUnclear: true,
+            errorType: 'audio_unclear',
+            mode: 'gemini',
+            model,
+            llmModel: model,
+            llmMs: Math.round(nowMs() - t0),
+            llmAttempts,
+            llmFallback: mIdx > 0,
+            message: 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।',
+          };
+        }
+
+        const banglaReply = sanitizeDisplayText(String(parsed.banglaReply || '')).slice(0, 1000);
+        if (!banglaReply) break;
 
         setLS(MODEL_CACHE_KEY, model);
         const allowedStatuses = new Set(['mastered', 'learning', 'weak']);
         const ev =
           parsed.phraseEvaluation && typeof parsed.phraseEvaluation === 'object' ? parsed.phraseEvaluation : {};
 
-        const banglaReply = String(parsed.banglaReply || '').slice(0, 1000);
-        const arabicHarakat = String(parsed.arabicHarakat || '').slice(0, 380);
+        const arabicHarakat = sanitizeDisplayText(String(parsed.arabicHarakat || '')).slice(0, 380);
         const fallbackScript = [banglaReply, arabicHarakat].filter(Boolean).join('. ');
 
         return {
           ok: true,
           mode: 'gemini',
           model,
+          llmModel: model,
           llmMs: Math.round(nowMs() - t0),
-          userTranscript: String(parsed.userTranscript || '').slice(0, 400),
+          llmAttempts,
+          llmFallback: mIdx > 0,
+          audioUnclear: false,
+          userTranscript: cleanTranscript || rawTranscript.slice(0, 400),
           banglaReply,
-          spokenScript: String(parsed.spokenScript || fallbackScript).slice(0, 560),
+          spokenScript: sanitizeDisplayText(String(parsed.spokenScript || fallbackScript)).slice(0, 560),
           arabicHarakat,
-          arabicPlain: String(parsed.arabicPlain || arabicHarakat)
+          arabicPlain: sanitizeDisplayText(String(parsed.arabicPlain || arabicHarakat))
             .replace(/[\u064B-\u065F\u0670]/g, '')
             .slice(0, 380),
-          banglaPronunciation: String(parsed.banglaPronunciation || '').slice(0, 380),
-          banglaMeaning: String(parsed.banglaMeaning || '').slice(0, 380),
+          banglaPronunciation: sanitizeDisplayText(String(parsed.banglaPronunciation || '')).slice(0, 380),
+          banglaMeaning: sanitizeDisplayText(String(parsed.banglaMeaning || '')).slice(0, 380),
           wordBreakdown: normalizeWordBreakdown(parsed.wordBreakdown),
-          dialectNote: String(parsed.dialectNote || '').slice(0, 460),
+          dialectNote: sanitizeDisplayText(String(parsed.dialectNote || '')).slice(0, 460),
           followUpSuggestions: Array.isArray(parsed.followUpSuggestions)
-            ? parsed.followUpSuggestions.map((s) => String(s).slice(0, 80)).slice(0, 3)
+            ? parsed.followUpSuggestions.map((s) => sanitizeDisplayText(String(s)).slice(0, 80)).slice(0, 3)
             : [],
-          teacherMemoryNote: String(parsed.teacherMemoryNote || '').slice(0, 240),
-          recentCorrection: String(parsed.recentCorrection || '').trim().slice(0, 180),
-          unresolvedQuestion: String(parsed.unresolvedQuestion || '').trim().slice(0, 180),
+          teacherMemoryNote: sanitizeDisplayText(String(parsed.teacherMemoryNote || '')).slice(0, 240),
+          recentCorrection: sanitizeDisplayText(String(parsed.recentCorrection || '')).trim().slice(0, 180),
+          unresolvedQuestion: sanitizeDisplayText(String(parsed.unresolvedQuestion || '')).trim().slice(0, 180),
           phraseEvaluation:
             parsed.phraseEvaluated && allowedStatuses.has(ev.status)
               ? {
                   status: ev.status,
                   score: Math.max(0, Math.min(100, Math.round(Number(ev.score) || 70))),
-                  mistakeNote: String(ev.mistakeNote || '').slice(0, 240),
+                  mistakeNote: sanitizeDisplayText(String(ev.mistakeNote || '')).slice(0, 240),
                 }
               : null,
         };
       } catch (e) {
-        if (lastStatus === 401 || lastStatus === 403) throw e;
-        lastError = e.message || lastError;
+        if (signal?.aborted || (e?.name === 'AbortError' && !e?.isTimeout)) {
+          const abortErr = new Error('অনুরোধটি বাতিল করা হয়েছে।');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        if (lastStatus === 401 || lastStatus === 403 || lastStatus === 429) throw e;
+        lastError = e?.isTimeout
+          ? `উত্তর আসতে দেরি হচ্ছে (${Math.round(timeoutMs / 1000)}s টাইমআউট)।`
+          : e?.message || lastError;
+        break; // Immediately move to fallback model on timeout/network failure
       }
     }
   }
@@ -877,6 +919,7 @@ export async function askTeacher({
   recentTurns = [],
   geminiKey = '',
   spaceId = DEFAULT_SPACE_ID,
+  signal = null,
 }) {
   const pack = getLanguagePack(spaceId || profile?.activeSpaceId || DEFAULT_SPACE_ID);
   const dayLesson = pack.getDayLesson(Number(dayNumber) || profile?.currentDay || 1);
@@ -912,14 +955,92 @@ export async function askTeacher({
       audioMimeType,
       languageFocus,
       speedMode,
+      signal,
     });
   } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') {
+      throw err;
+    }
     return buildOfflineGuidance({
       profile,
       dayLesson,
       currentPhrase,
       geminiError: err.message || 'Unknown error',
     });
+  }
+}
+
+/**
+ * Lightweight non-blocking card extractor for Live Mode turns (BYO key only).
+ * Skips calls when modelText contains zero Arabic characters to save free-tier quota.
+ * Uses gemini-3.5-flash-lite with MINIMAL thinking and a strict 8s timeout (1 attempt, fail silently).
+ */
+export async function extractTutorCardFromLiveTurn({
+  apiKey = '',
+  userText = '',
+  modelText = '',
+  signal = null,
+} = {}) {
+  const cleanKey = String(apiKey || '').trim();
+  const cleanModel = sanitizeDisplayText(String(modelText || '')).trim().slice(0, 900);
+  if (!cleanKey || !cleanModel || !/[\u0600-\u06FF]/.test(cleanModel)) {
+    return null;
+  }
+
+  const prompt = `Extract a compact Kuwaiti Arabic study card from this live tutor reply.
+Student said: "${sanitizeDisplayText(String(userText || '')).slice(0, 240)}"
+Tutor replied: "${cleanModel}"
+
+Return ONLY valid compact JSON (no markdown fences):
+{
+  "arabicHarakat": "main Kuwaiti phrase with full Harakat (empty string if none)",
+  "arabicPlain": "same phrase without Harakat",
+  "banglaPronunciation": "simple Bangla pronunciation guide",
+  "banglaMeaning": "short Bangla meaning",
+  "wordBreakdown": [{ "ar": "word with Harakat", "arPlain": "plain", "bn": "Bangla sound", "meaning": "Bangla meaning" }],
+  "dialectNote": "1 short Kuwaiti tip (e.g. if student said Fusha وَأَنْتَ suggest Kuwaiti وِإِنْتَ؟)"
+}`;
+
+  try {
+    const model = 'gemini-3.5-flash-lite';
+    const resp = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: 'POST',
+        headers: buildGeminiHeaders(cleanKey),
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            maxOutputTokens: 512,
+            thinkingConfig: { thinkingLevel: 'MINIMAL' },
+          },
+        }),
+      },
+      8000,
+      signal
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const parsed = safeParseJson(extractResponseText(data));
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const arabicHarakat = sanitizeDisplayText(String(parsed.arabicHarakat || '')).trim().slice(0, 380);
+    if (!arabicHarakat || !/[\u0600-\u06FF]/.test(arabicHarakat)) return null;
+
+    return {
+      arabicHarakat,
+      arabicPlain: sanitizeDisplayText(String(parsed.arabicPlain || arabicHarakat))
+        .replace(/[\u064B-\u065F\u0670]/g, '')
+        .trim()
+        .slice(0, 380),
+      banglaPronunciation: sanitizeDisplayText(String(parsed.banglaPronunciation || '')).trim().slice(0, 380),
+      banglaMeaning: sanitizeDisplayText(String(parsed.banglaMeaning || '')).trim().slice(0, 380),
+      wordBreakdown: normalizeWordBreakdown(parsed.wordBreakdown),
+      dialectNote: sanitizeDisplayText(String(parsed.dialectNote || '')).trim().slice(0, 460),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -973,7 +1094,7 @@ Return ONLY valid compact JSON (no markdown fences):
         maxOutputTokens: 512,
         ...(thinkingConfig ? { thinkingConfig } : {}),
       };
-      const resp = await fetch(
+      const resp = await fetchWithTimeout(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: 'POST',
@@ -982,7 +1103,8 @@ Return ONLY valid compact JSON (no markdown fences):
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
             generationConfig,
           }),
-        }
+        },
+        8000
       );
       if (!resp.ok) continue;
       const data = await resp.json();

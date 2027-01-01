@@ -2,23 +2,34 @@ import React, { useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, KeyRound, Mic, MicOff, RotateCcw, Gauge, Radio, PhoneOff } from 'lucide-react';
 import { KuwaitiGuruAgentOrb } from './KuwaitiGuruAgentOrb';
+import { MixedText } from './MixedText';
+import { sanitizeDisplayText } from '../lib/textSafety';
 
 function toBn(n) {
   return String(n).replace(/\d/g, (d) => ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'][Number(d)]);
 }
 
+function shortModelLabel(model = '') {
+  const m = String(model || '').toLowerCase();
+  if (m.includes('3.8-flash')) return '3.8-flash';
+  if (m.includes('3.5-flash-lite')) return '3.5-lite';
+  if (m.includes('4-hydrogen')) return '4-hydro';
+  return m ? m.replace(/^models\//, '').replace(/^gemini-/, '') : '';
+}
+
 function getStatusLabel(state, talkMode, agentEngineMode, liveMuted) {
   if (agentEngineMode === 'live') {
     if (liveMuted) return 'মাইক মিউট করা আছে';
-    if (state === 'thinking') return 'লাইভ সংযোগ তৈরি হচ্ছে...';
+    if (state === 'thinking' || state === 'arming') return 'লাইভ সংযোগ তৈরি হচ্ছে...';
     if (state === 'speaking') return 'উস্তাদ কুয়েতি বলছেন (কথা বললে থামবেন)...';
     if (state === 'listening') return 'লাইভ শুনছি... সরাসরি বাংলা বা কুয়েতি বলুন';
     return 'লাইভ সেশন শুরু করতে প্রস্তুত';
   }
+  if (state === 'arming') return 'মাইক তৈরি হচ্ছে...';
   if (state === 'listening') {
     return talkMode === 'tap'
-      ? 'শুনছি... শেষ হলে আবার ট্যাপ করুন'
-      : 'রেকর্ড হচ্ছে... শেষ হলে আঙুল ছাড়ুন';
+      ? 'শুনছি — এখন বলুন! শেষ হলে আবার ট্যাপ করুন'
+      : 'শুনছি — এখন বলুন! শেষ হলে আঙুল ছাড়ুন';
   }
   if (state === 'thinking') return 'উস্তাদ কুয়েতি শুনছেন ও ভাবছেন...';
   if (state === 'speaking') return 'উস্তাদ কুয়েতি উত্তর দিচ্ছেন...';
@@ -31,6 +42,7 @@ function getStatusHint(state, agentEngineMode) {
     if (state === 'speaking') return 'মাঝখানে কথা বললেই উস্তাদ থেমে শুনবেন';
     return '';
   }
+  if (state === 'arming') return 'এক মুহূর্ত অপেক্ষা করুন, তারপর বলা শুরু করুন';
   if (state === 'idle') return 'বাংলা বা কুয়েতি আরবি—যেকোনো ভাষায় বলুন';
   if (state === 'speaking') return 'থামাতে আইকনে ট্যাপ করুন';
   return '';
@@ -247,6 +259,12 @@ export function AgentModeOverlay({
         )}
 
         {/* Live Recording Timer (Cascade) */}
+        {!isLive && state === 'arming' && (
+          <div className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-xs font-bold">
+            <span className="w-2 h-2 rounded-full bg-[#E0B85D] animate-pulse" />
+            মাইক প্রস্তুত হচ্ছে...
+          </div>
+        )}
         {!isLive && state === 'listening' && (
           <div className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-[#2ED8A7]/18 border border-[#2ED8A7]/45 text-[#094438] text-xs font-bold tabular-nums">
             <span className="w-2 h-2 rounded-full bg-[#C84B4B] animate-pulse" />
@@ -262,7 +280,7 @@ export function AgentModeOverlay({
           <p className="mt-1 text-xs text-[#4F635E]">{statusHint}</p>
         )}
 
-        {/* Optional Latency HUD (shows TTFA separately!) */}
+        {/* Optional Latency HUD (shows model, retries, and TTFA separately!) */}
         {showLatencyHud && latencyMetrics && !isLive && (
           <div className="mt-2 inline-flex flex-wrap justify-center items-center gap-x-2 gap-y-0.5 px-3 py-1 rounded-full bg-[#EFEAE0] border border-[#D8D1C2] text-[10px] font-mono text-[#1A2624]">
             <Gauge className="w-3 h-3 text-[#0D5B4B]" />
@@ -273,6 +291,12 @@ export function AgentModeOverlay({
             </strong>
             <span>tts {latencyMetrics.ttsMs ?? 0}ms</span>
             <span>tot {latencyMetrics.totalMs ?? 0}ms</span>
+            {shortModelLabel(latencyMetrics.llmModel) && (
+              <span className="text-[#0D5B4B] font-bold">{shortModelLabel(latencyMetrics.llmModel)}</span>
+            )}
+            {Number(latencyMetrics.llmAttempts) > 1 && (
+              <span className="text-[#7C5511] font-bold">retry:{latencyMetrics.llmAttempts}</span>
+            )}
             {latencyMetrics.cacheHit && <span className="text-[#1D9A78] font-bold">⚡ক্যাশ</span>}
           </div>
         )}
@@ -292,7 +316,7 @@ export function AgentModeOverlay({
         {/* Live Transcript Preview */}
         {liveTranscript && (isLive || state !== 'listening') && (
           <div className="mt-3 w-full rounded-2xl bg-[#0D5B4B]/8 border border-[#0D5B4B]/15 px-4 py-2 text-xs font-semibold text-[#0D5B4B]">
-            আপনি বলেছেন: “{liveTranscript}”
+            <MixedText as="span" text={`আপনি বলেছেন: “${liveTranscript}”`} />
           </div>
         )}
 
@@ -389,7 +413,7 @@ export function AgentModeOverlay({
           <div className="mt-4 w-full rounded-2xl bg-white/90 border border-[#E6E0D3] px-5 py-4 shadow-sm max-h-[32vh] overflow-y-auto">
             {arabicSubtitle && (
               <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
-                {arabicSubtitle}
+                {sanitizeDisplayText(arabicSubtitle)}
               </p>
             )}
             {!isLive && (arabicSubtitle || banglaTextForReplay) && (
@@ -398,14 +422,14 @@ export function AgentModeOverlay({
                   <>
                     <button
                       type="button"
-                      onClick={() => onReplayArabic(arabicSubtitle, false, arabicPlainSubtitle)}
+                      onClick={() => onReplayArabic(sanitizeDisplayText(arabicSubtitle), false, arabicPlainSubtitle)}
                       className="px-3.5 py-1.5 rounded-full bg-[#0D5B4B] text-white text-xs font-bold hover:bg-[#094438] active:scale-95 transition cursor-pointer"
                     >
                       🔊 আরবি শুনুন
                     </button>
                     <button
                       type="button"
-                      onClick={() => onReplayArabic(arabicSubtitle, true, arabicPlainSubtitle)}
+                      onClick={() => onReplayArabic(sanitizeDisplayText(arabicSubtitle), true, arabicPlainSubtitle)}
                       className="px-3.5 py-1.5 rounded-full bg-[#F4F0E5] text-[#0D5B4B] border border-[#E5DEC9] text-xs font-bold hover:bg-[#EAE3D2] active:scale-95 transition cursor-pointer"
                     >
                       🐢 ধীরে শুনুন
@@ -424,9 +448,10 @@ export function AgentModeOverlay({
               </div>
             )}
             {banglaSubtitle && (
-              <p className="mt-2.5 text-sm text-[#1A2624] leading-relaxed whitespace-pre-line">
-                {banglaSubtitle}
-              </p>
+              <MixedText
+                text={banglaSubtitle}
+                className="mt-2.5 text-sm text-[#1A2624] leading-relaxed whitespace-pre-line"
+              />
             )}
             {!isLive && !hasBanglaTts && banglaSubtitle && (
               <p className="mt-2 text-[11px] text-[#7C5511]">

@@ -1,16 +1,21 @@
 import { getLanguagePack, DEFAULT_SPACE_ID } from '../../src/languagePacks/registry.js';
+import {
+  buildHardenedAudioPrompt,
+  fetchWithTimeout,
+  isHallucinatedTranscript,
+  stripTimestampArtifacts,
+  sanitizeDisplayText,
+} from '../../src/lib/textSafety.js';
 
 // December 2026 active models — NO deprecated gemini-2.5-flash / gemini-2.0-flash / gemini-1.5-*
 export const SERVER_CHAT_MODELS_FAST = [
   'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
-  'gemini-4-hydrogen',
 ];
 
 export const SERVER_CHAT_MODELS_SMART = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
 ];
 
 export const SERVER_CHAT_MODELS = SERVER_CHAT_MODELS_FAST;
@@ -24,7 +29,11 @@ export const SERVER_TTS_MODELS = [
 export const DEFAULT_TUTOR_VOICE = 'Charon';
 export const DEFAULT_TTS_STYLE = 'warm, friendly, clear tutor tone';
 
-export function resolveChatModelOrder(speedMode = 'fast') {
+export function resolveChatModelOrder(speedMode = 'fast', hasAudio = false) {
+  // For short mixed Bangla+Arabic audio turns, prefer gemini-3.8-flash LOW first for transcription accuracy
+  if (hasAudio && speedMode !== 'lite_audio') {
+    return SERVER_CHAT_MODELS_SMART;
+  }
   return speedMode === 'smart' ? SERVER_CHAT_MODELS_SMART : SERVER_CHAT_MODELS_FAST;
 }
 
@@ -88,10 +97,7 @@ export function buildServerMultiTurnContents(
   }
 
   if (audioBase64) {
-    const audioPrompt =
-      languageFocus === 'ar'
-        ? 'অডিওটি শোনো। userTranscript-এ লেখো ছাত্র কী বলেছে। কুয়েতি বলার চেষ্টা করলে নরমভাবে সংশোধন দাও; নতুন প্রশ্ন করলে সরাসরি উত্তর দাও। শেষে ১টি ছোট প্রশ্ন রাখো।'
-        : 'অডিওটি শোনো (বাংলা/কুয়েতি/মিশ্র)। userTranscript-এ স্পষ্টভাবে লেখো ছাত্র কী বলেছে, সরাসরি সেই প্রশ্নের উত্তর দাও এবং সংক্ষিপ্ত spokenScript দাও।';
+    const audioPrompt = buildHardenedAudioPrompt(recentTurns, languageFocus);
 
     if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
       contents.push({ role: 'model', parts: [{ text: 'জি, শুনছি।' }] });
@@ -215,99 +221,171 @@ export async function callServerGeminiTeacher({
   speedMode = 'fast',
 }) {
   const t0 = Date.now();
+  const hasAudio = Boolean(audioBase64);
   const contents = buildServerMultiTurnContents(recentTurns, userMessage, {
     audioBase64,
     audioMimeType,
     languageFocus,
   });
 
-  const modelList = resolveChatModelOrder(speedMode);
+  const modelList = resolveChatModelOrder(speedMode, hasAudio).slice(0, 2);
   let lastStatus = 0;
   let lastError = '';
+  let llmAttempts = 0;
 
-  for (const model of modelList) {
+  for (let mIdx = 0; mIdx < modelList.length; mIdx += 1) {
+    const model = modelList[mIdx];
+    const timeoutMs = mIdx === 0 ? 10000 : 8000;
     const thinkingConfig = getThinkingConfig(model);
-    const body = {
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents,
-      generationConfig: {
-        responseMimeType: 'application/json',
-        maxOutputTokens: 900,
-        ...(thinkingConfig ? { thinkingConfig } : {}),
-      },
+    let generationConfig = {
+      responseMimeType: 'application/json',
+      maxOutputTokens: 900,
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     };
 
-    try {
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: JSON.stringify(body),
-        }
-      );
+    // Default: 1 primary attempt per model. Only retry once if HTTP 400 explicitly names thinking/responseMimeType.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      llmAttempts += 1;
+      const body = {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig,
+      };
 
-      if (!resp.ok) {
-        lastStatus = resp.status;
-        lastError = (await resp.text().catch(() => '')).slice(0, 180);
-        if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+      try {
+        const resp = await fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify(body),
+          },
+          timeoutMs
+        );
+
+        if (!resp.ok) {
+          lastStatus = resp.status;
+          const rawErr = (await resp.text().catch(() => '')).slice(0, 260);
+          lastError = rawErr.slice(0, 180);
+
+          if (resp.status === 400 && attempt === 0) {
+            const lowerErr = rawErr.toLowerCase();
+            if (/thinking|thinkinglevel|thinkingconfig/.test(lowerErr) && generationConfig.thinkingConfig) {
+              const { thinkingConfig: _removed, ...rest } = generationConfig;
+              generationConfig = rest;
+              continue;
+            }
+            if (/responsemimetype|json|schema/.test(lowerErr) && generationConfig.responseMimeType) {
+              const { responseMimeType: _removed, ...rest } = generationConfig;
+              generationConfig = rest;
+              continue;
+            }
+          }
+
+          if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+            return {
+              ok: false,
+              status: resp.status,
+              error: lastError || 'Gemini API error',
+              llmAttempts,
+              llmFallback: mIdx > 0,
+            };
+          }
           break;
         }
-        continue;
+
+        const data = await resp.json();
+        const rawText = extractText(data);
+        const parsed = safeParseJson(rawText);
+        if (!parsed || typeof parsed !== 'object') break;
+
+        const audioUnclear = parsed.audioUnclear === true;
+        const rawTranscript = String(parsed.userTranscript || '').slice(0, 400);
+        const cleanTranscript = sanitizeDisplayText(stripTimestampArtifacts(rawTranscript));
+        const banglaReply = sanitizeDisplayText(String(parsed.banglaReply || '')).slice(0, 1000);
+
+        if (hasAudio && (audioUnclear || isHallucinatedTranscript(rawTranscript))) {
+          // Retry on fallback model once if primary wasn't gemini-3.8-flash
+          if (mIdx === 0 && !model.includes('gemini-3.8-flash') && modelList.length > 1) {
+            break;
+          }
+          return {
+            ok: true,
+            mode: 'gemini',
+            model,
+            llmModel: model,
+            llmMs: Date.now() - t0,
+            llmAttempts,
+            llmFallback: mIdx > 0,
+            audioUnclear: true,
+            userTranscript: '',
+            banglaReply: banglaReply || 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।',
+          };
+        }
+
+        if (!banglaReply) break;
+
+        const allowedStatuses = new Set(['mastered', 'learning', 'weak']);
+        const ev =
+          parsed.phraseEvaluation && typeof parsed.phraseEvaluation === 'object' ? parsed.phraseEvaluation : {};
+        const arabicHarakat = sanitizeDisplayText(String(parsed.arabicHarakat || '')).slice(0, 380);
+        const fallbackScript = [banglaReply, arabicHarakat].filter(Boolean).join('. ');
+
+        return {
+          ok: true,
+          mode: 'gemini',
+          model,
+          llmModel: model,
+          llmMs: Date.now() - t0,
+          llmAttempts,
+          llmFallback: mIdx > 0,
+          audioUnclear: false,
+          userTranscript: cleanTranscript || rawTranscript.slice(0, 400),
+          banglaReply,
+          spokenScript: sanitizeDisplayText(String(parsed.spokenScript || fallbackScript)).slice(0, 560),
+          arabicHarakat,
+          arabicPlain: sanitizeDisplayText(String(parsed.arabicPlain || arabicHarakat))
+            .replace(/[\u064B-\u065F\u0670]/g, '')
+            .slice(0, 380),
+          banglaPronunciation: sanitizeDisplayText(String(parsed.banglaPronunciation || '')).slice(0, 380),
+          banglaMeaning: sanitizeDisplayText(String(parsed.banglaMeaning || '')).slice(0, 380),
+          wordBreakdown: normalizeWordBreakdown(parsed.wordBreakdown),
+          dialectNote: sanitizeDisplayText(String(parsed.dialectNote || '')).slice(0, 460),
+          followUpSuggestions: Array.isArray(parsed.followUpSuggestions)
+            ? parsed.followUpSuggestions.map((s) => sanitizeDisplayText(String(s)).slice(0, 80)).slice(0, 3)
+            : [],
+          teacherMemoryNote: sanitizeDisplayText(String(parsed.teacherMemoryNote || '')).slice(0, 240),
+          recentCorrection: sanitizeDisplayText(String(parsed.recentCorrection || '')).trim().slice(0, 180),
+          unresolvedQuestion: sanitizeDisplayText(String(parsed.unresolvedQuestion || '')).trim().slice(0, 180),
+          phraseEvaluation:
+            parsed.phraseEvaluated && allowedStatuses.has(ev.status)
+              ? {
+                  status: ev.status,
+                  score: Math.max(0, Math.min(100, Math.round(Number(ev.score) || 70))),
+                  mistakeNote: sanitizeDisplayText(String(ev.mistakeNote || '')).slice(0, 240),
+                }
+              : null,
+        };
+      } catch (e) {
+        lastError = e?.isTimeout
+          ? `Timeout (${timeoutMs}ms)`
+          : e?.message || lastError;
+        if (e?.isTimeout) lastStatus = 504;
+        break; // Immediately move to fallback model on timeout/network error
       }
-
-      const data = await resp.json();
-      const rawText = extractText(data);
-      const parsed = safeParseJson(rawText);
-      if (!parsed || typeof parsed !== 'object' || !parsed.banglaReply) continue;
-
-      const allowedStatuses = new Set(['mastered', 'learning', 'weak']);
-      const ev =
-        parsed.phraseEvaluation && typeof parsed.phraseEvaluation === 'object' ? parsed.phraseEvaluation : {};
-      const banglaReply = String(parsed.banglaReply || '').slice(0, 1000);
-      const arabicHarakat = String(parsed.arabicHarakat || '').slice(0, 380);
-      const fallbackScript = [banglaReply, arabicHarakat].filter(Boolean).join('. ');
-
-      return {
-        ok: true,
-        mode: 'gemini',
-        model,
-        llmMs: Date.now() - t0,
-        userTranscript: String(parsed.userTranscript || '').slice(0, 400),
-        banglaReply,
-        spokenScript: String(parsed.spokenScript || fallbackScript).slice(0, 560),
-        arabicHarakat,
-        arabicPlain: String(parsed.arabicPlain || arabicHarakat)
-          .replace(/[\u064B-\u065F\u0670]/g, '')
-          .slice(0, 380),
-        banglaPronunciation: String(parsed.banglaPronunciation || '').slice(0, 380),
-        banglaMeaning: String(parsed.banglaMeaning || '').slice(0, 380),
-        wordBreakdown: normalizeWordBreakdown(parsed.wordBreakdown),
-        dialectNote: String(parsed.dialectNote || '').slice(0, 460),
-        followUpSuggestions: Array.isArray(parsed.followUpSuggestions)
-          ? parsed.followUpSuggestions.map((s) => String(s).slice(0, 80)).slice(0, 3)
-          : [],
-        teacherMemoryNote: String(parsed.teacherMemoryNote || '').slice(0, 240),
-        recentCorrection: String(parsed.recentCorrection || '').trim().slice(0, 180),
-        unresolvedQuestion: String(parsed.unresolvedQuestion || '').trim().slice(0, 180),
-        phraseEvaluation:
-          parsed.phraseEvaluated && allowedStatuses.has(ev.status)
-            ? {
-                status: ev.status,
-                score: Math.max(0, Math.min(100, Math.round(Number(ev.score) || 70))),
-                mistakeNote: String(ev.mistakeNote || '').slice(0, 240),
-              }
-            : null,
-      };
-    } catch (e) {
-      lastError = e.message || lastError;
     }
   }
 
-  return { ok: false, status: lastStatus || 502, error: lastError || 'Gemini API failed' };
+  return {
+    ok: false,
+    status: lastStatus || 502,
+    error: lastError || 'Gemini API failed',
+    llmAttempts,
+    llmFallback: modelList.length > 1,
+  };
 }
 
 function buildServerTtsBody({ model, text, voiceName, style, arabicOnly }) {
