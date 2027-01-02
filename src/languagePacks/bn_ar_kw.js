@@ -1,4 +1,4 @@
-import { getDayLesson, getPhraseById, getAllPhrases, CURRICULUM } from '../data/curriculum.js';
+import { getDayLesson, getPhraseById, getAllPhrases, CURRICULUM, WEEKS } from '../data/curriculum.js';
 
 /**
  * Kuwaiti Arabic (bn -> ar-KW) Active Language Pack.
@@ -204,6 +204,7 @@ export const BN_AR_KW_PACK = {
   getDayLesson,
   getPhraseById,
   getAllPhrases,
+  weeks: WEEKS,
   days: CURRICULUM,
   buildSystemPrompt: buildKuwaitiSystemPrompt,
   buildLiveSystemPrompt: buildKuwaitiLiveSystemPrompt,

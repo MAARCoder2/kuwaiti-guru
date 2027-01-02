@@ -125,7 +125,27 @@ export function extractLastAssistantArabic(recentTurns = []) {
 /**
  * Shared hardened audio prompt used identically by both client BYO path and Vercel serverless API.
  */
-export function buildHardenedAudioPrompt(recentTurns = [], languageFocus = 'bn') {
+export function buildHardenedAudioPrompt(recentTurns = [], languageFocus = 'bn', options = {}) {
+  const spaceId = String(options?.spaceId || '').toLowerCase();
+  const practiceMode = String(options?.practiceMode || '').toLowerCase();
+
+  if (spaceId === 'bn__en-ielts') {
+    if (practiceMode === 'taster' || practiceMode === 'full_mock') {
+      return `Listen carefully to the candidate's short English IELTS Speaking response.
+Strict examiner transcription rules:
+1. Never output timestamps or timecodes (e.g. 00:00:01 - 00:00:03 or [00:01]) in userTranscript.
+2. Transcribe accurately in standard English ONLY — zero Bangla, zero coaching, zero scoring.
+3. If the audio is truly silent, clipped, or unintelligible noise, set userTranscript: "" and "audioUnclear": true.
+4. Keep spokenScript concise (1-2 natural examiner sentences, one question at a time).`;
+    }
+    return `ছোট ভয়েস ক্লিপটি মনোযোগ দিয়ে শোনো (ইংরেজি, বাংলা বা মিশ্র হতে পারে)। ছাত্র IELTS Speaking অনুশীলন করছে — সরাসরি, উষ্ণ ও কার্যকর উত্তর দাও।
+
+কঠোর ট্রান্সক্রিপশন নিয়ম:
+১. userTranscript-এ কখনো টাইমস্ট্যাম্প বা টাইমকোড লিখবে না (যেমন 00:00:01 - 00:00:03 বা [00:01])।
+২. ইংরেজি কথা ইংরেজি হরফে ও বাংলা কথা বাংলা হরফে লেখো।
+৩. অডিওটি সত্যিই অস্পষ্ট, ফাঁকা বা কেবল নয়েজ হলে অনুমান না করে userTranscript: "" এবং "audioUnclear": true দাও।`;
+  }
+
   const lastAr = extractLastAssistantArabic(recentTurns);
   const contextLine = lastAr
     ? `\nআগের কুয়েতি বাক্য: "${lastAr.arabicHarakat}"${

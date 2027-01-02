@@ -6,16 +6,22 @@ import {
   stripTimestampArtifacts,
   sanitizeDisplayText,
 } from '../../src/lib/textSafety.js';
+import { markModelCooldown, orderModelsByHealth } from '../../src/lib/modelHealth.js';
+import { normalizeIeltsReport } from '../../src/lib/ieltsScoring.js';
 
 // December 2026 active models — NO deprecated gemini-2.5-flash / gemini-2.0-flash / gemini-1.5-*
 export const SERVER_CHAT_MODELS_FAST = [
   'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
   'gemini-3.8-flash',
+  'gemini-4-hydrogen',
 ];
 
 export const SERVER_CHAT_MODELS_SMART = [
   'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
 ];
 
 export const SERVER_CHAT_MODELS = SERVER_CHAT_MODELS_FAST;
@@ -29,8 +35,31 @@ export const SERVER_TTS_MODELS = [
 export const DEFAULT_TUTOR_VOICE = 'Charon';
 export const DEFAULT_TTS_STYLE = 'warm, friendly, clear tutor tone';
 
+export function sanitizeIeltsMeta(raw = null) {
+  if (!raw || typeof raw !== 'object') return null;
+  const allowedModes = new Set(['taster', 'full_mock', 'pronunciation', 'voice_lesson', 'roleplay', 'revision']);
+  const allowedAccents = new Set(['british', 'american', 'australian']);
+  const practiceMode = allowedModes.has(String(raw.practiceMode || '').toLowerCase())
+    ? String(raw.practiceMode).toLowerCase()
+    : 'voice_lesson';
+  const accent = allowedAccents.has(String(raw.accent || '').toLowerCase())
+    ? String(raw.accent).toLowerCase()
+    : 'british';
+  return {
+    practiceMode,
+    accent,
+    targetBand: Math.max(4, Math.min(9, Number(raw.targetBand) || 7.0)),
+    mockPart: Math.max(1, Math.min(3, Math.round(Number(raw.mockPart) || 1))),
+    mockTurn: Math.max(1, Math.min(20, Math.round(Number(raw.mockTurn) || 1))),
+    mockMaxTurns: Math.max(1, Math.min(20, Math.round(Number(raw.mockMaxTurns) || (practiceMode === 'taster' ? 4 : 12)))),
+    cueCardTopic: sanitizeDisplayText(String(raw.cueCardTopic || '')).slice(0, 200),
+    targetSentence: sanitizeDisplayText(String(raw.targetSentence || '')).slice(0, 280),
+    ipaFocus: sanitizeDisplayText(String(raw.ipaFocus || '')).slice(0, 140),
+  };
+}
+
 export function resolveChatModelOrder(speedMode = 'fast', hasAudio = false) {
-  // For short mixed Bangla+Arabic audio turns, prefer gemini-3.8-flash LOW first for transcription accuracy
+  // For short mixed audio turns, prefer gemini-3.8-flash LOW first for transcription accuracy
   if (hasAudio && speedMode !== 'lite_audio') {
     return SERVER_CHAT_MODELS_SMART;
   }
@@ -46,11 +75,13 @@ export function resolveTtsModelOrder(preferredModel = '') {
   return SERVER_TTS_MODELS;
 }
 
-function getThinkingConfig(model) {
+function getThinkingConfig(model, preferMinimal = true) {
   const m = String(model || '').toLowerCase();
-  // gemini-3.8-flash REJECTS "MINIMAL" and deprecated thinkingBudget -> always use "LOW"
-  if (m.includes('gemini-3.8-flash')) return { thinkingLevel: 'LOW' };
-  if (m.includes('gemini-3.5-flash-lite')) return { thinkingLevel: 'MINIMAL' };
+  // gemini-3.8-flash & gemini-4-hydrogen -> "LOW" (3.8-flash REJECTS "MINIMAL"!)
+  if (m.includes('gemini-3.8-flash') || m.includes('gemini-4-hydrogen')) return { thinkingLevel: 'LOW' };
+  if (m.includes('gemini-3.5-flash-lite') || m.includes('gemini-3.6-flash')) {
+    return { thinkingLevel: preferMinimal ? 'MINIMAL' : 'LOW' };
+  }
   if (/^gemini-(3\.[5-9]|4)/i.test(m)) return { thinkingLevel: 'LOW' };
   return null;
 }
@@ -64,10 +95,11 @@ function stripBreakdown(text = '') {
 export function buildServerMultiTurnContents(
   recentTurns,
   userMessage,
-  { audioBase64 = '', audioMimeType = 'audio/webm', languageFocus = 'bn' } = {}
+  { audioBase64 = '', audioMimeType = 'audio/webm', languageFocus = 'bn', spaceId = DEFAULT_SPACE_ID, practiceMode = '' } = {}
 ) {
   const contents = [];
   const slice = (Array.isArray(recentTurns) ? recentTurns : []).slice(-4);
+  const isIelts = String(spaceId || '').toLowerCase() === 'bn__en-ielts';
 
   for (const t of slice) {
     const role = t?.role === 'user' ? 'user' : 'model';
@@ -78,9 +110,10 @@ export function buildServerMultiTurnContents(
       const base = stripBreakdown(t?.banglaText).slice(0, 320);
       const interruptedTag =
         t?.turnStatus === 'interrupted'
-          ? ` [ছাত্র মাঝপথে থামিয়েছে: ~${Math.round((Number(t.heardRatio) || 0) * 100)}% শুনেছে]`
+          ? ` [${isIelts ? 'Interrupted at' : 'ছাত্র মাঝপথে থামিয়েছে:'} ~${Math.round((Number(t.heardRatio) || 0) * 100)}%]`
           : '';
-      text = [base + interruptedTag, t?.arabicHarakat ? `কুয়েতি: ${t.arabicHarakat}` : '']
+      const targetLine = t?.arabicHarakat ? `${isIelts ? 'Sample' : 'কুয়েতি'}: ${t.arabicHarakat}` : '';
+      text = [base + interruptedTag, targetLine]
         .filter(Boolean)
         .join('\n');
     }
@@ -97,10 +130,10 @@ export function buildServerMultiTurnContents(
   }
 
   if (audioBase64) {
-    const audioPrompt = buildHardenedAudioPrompt(recentTurns, languageFocus);
+    const audioPrompt = buildHardenedAudioPrompt(recentTurns, languageFocus, { spaceId, practiceMode });
 
     if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
-      contents.push({ role: 'model', parts: [{ text: 'জি, শুনছি।' }] });
+      contents.push({ role: 'model', parts: [{ text: isIelts ? 'Go ahead, I am listening.' : 'জি, শুনছি।' }] });
     }
     contents.push({
       role: 'user',
@@ -170,6 +203,7 @@ export function buildServerSystemPrompt({
   dayNumber = 1,
   phraseId = '',
   mode = 'voice_lesson',
+  ieltsMeta = null,
 }) {
   const pack = getLanguagePack(spaceId || DEFAULT_SPACE_ID);
   const dayLesson = pack.getDayLesson(Number(dayNumber) || 1);
@@ -193,6 +227,7 @@ export function buildServerSystemPrompt({
           phraseId: d.phraseId,
           priority: (d.status === 'weak' ? 0 : 1) + (isDue ? 0 : 2),
           arabicHarakat: phraseObj?.arabicHarakat || '',
+          promptEn: phraseObj?.promptEn || '',
           banglaMeaning: phraseObj?.banglaMeaning || '',
         });
       }
@@ -207,6 +242,7 @@ export function buildServerSystemPrompt({
     weakList: dueWeak.slice(0, 3),
     masteredCount,
     mode,
+    ieltsMeta: sanitizeIeltsMeta(ieltsMeta),
   });
 }
 
@@ -219,24 +255,31 @@ export async function callServerGeminiTeacher({
   audioMimeType,
   languageFocus = 'bn',
   speedMode = 'fast',
+  spaceId = DEFAULT_SPACE_ID,
+  ieltsMeta = null,
 }) {
   const t0 = Date.now();
   const hasAudio = Boolean(audioBase64);
+  const safeMeta = sanitizeIeltsMeta(ieltsMeta);
   const contents = buildServerMultiTurnContents(recentTurns, userMessage, {
     audioBase64,
     audioMimeType,
     languageFocus,
+    spaceId,
+    practiceMode: safeMeta?.practiceMode || '',
   });
 
-  const modelList = resolveChatModelOrder(speedMode, hasAudio).slice(0, 2);
+  const modelList = orderModelsByHealth(resolveChatModelOrder(speedMode, hasAudio)).slice(0, 3);
+  const preferMinimal = speedMode !== 'smart';
   let lastStatus = 0;
   let lastError = '';
   let llmAttempts = 0;
+  let llmFailReason = '';
 
   for (let mIdx = 0; mIdx < modelList.length; mIdx += 1) {
     const model = modelList[mIdx];
-    const timeoutMs = mIdx === 0 ? 10000 : 8000;
-    const thinkingConfig = getThinkingConfig(model);
+    const timeoutMs = mIdx === 0 ? 6500 : 5500;
+    const thinkingConfig = getThinkingConfig(model, preferMinimal);
     let generationConfig = {
       responseMimeType: 'application/json',
       maxOutputTokens: 900,
@@ -285,14 +328,21 @@ export async function callServerGeminiTeacher({
             }
           }
 
-          if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+          // ONLY auth errors (401/403) stop immediately!
+          if (resp.status === 401 || resp.status === 403) {
             return {
               ok: false,
               status: resp.status,
               error: lastError || 'Gemini API error',
               llmAttempts,
               llmFallback: mIdx > 0,
+              llmFailReason: String(resp.status),
             };
+          }
+          if ([429, 503, 500, 504, 404].includes(resp.status)) {
+            const reason = String(resp.status);
+            if (!llmFailReason) llmFailReason = reason;
+            markModelCooldown(model, reason);
           }
           break;
         }
@@ -300,7 +350,11 @@ export async function callServerGeminiTeacher({
         const data = await resp.json();
         const rawText = extractText(data);
         const parsed = safeParseJson(rawText);
-        if (!parsed || typeof parsed !== 'object') break;
+        if (!parsed || typeof parsed !== 'object') {
+          if (!llmFailReason) llmFailReason = 'empty_json';
+          markModelCooldown(model, 'empty_json');
+          break;
+        }
 
         const audioUnclear = parsed.audioUnclear === true;
         const rawTranscript = String(parsed.userTranscript || '').slice(0, 400);
@@ -308,7 +362,6 @@ export async function callServerGeminiTeacher({
         const banglaReply = sanitizeDisplayText(String(parsed.banglaReply || '')).slice(0, 1000);
 
         if (hasAudio && (audioUnclear || isHallucinatedTranscript(rawTranscript))) {
-          // Retry on fallback model once if primary wasn't gemini-3.8-flash
           if (mIdx === 0 && !model.includes('gemini-3.8-flash') && modelList.length > 1) {
             break;
           }
@@ -320,13 +373,18 @@ export async function callServerGeminiTeacher({
             llmMs: Date.now() - t0,
             llmAttempts,
             llmFallback: mIdx > 0,
+            llmFailReason,
             audioUnclear: true,
             userTranscript: '',
             banglaReply: banglaReply || 'শুরুটা পরিষ্কার শোনা যায়নি — একটু থেমে আরেকবার বলুন।',
           };
         }
 
-        if (!banglaReply) break;
+        if (!banglaReply) {
+          if (!llmFailReason) llmFailReason = 'empty_reply';
+          markModelCooldown(model, 'empty_reply');
+          break;
+        }
 
         const allowedStatuses = new Set(['mastered', 'learning', 'weak']);
         const ev =
@@ -342,6 +400,7 @@ export async function callServerGeminiTeacher({
           llmMs: Date.now() - t0,
           llmAttempts,
           llmFallback: mIdx > 0,
+          llmFailReason,
           audioUnclear: false,
           userTranscript: cleanTranscript || rawTranscript.slice(0, 400),
           banglaReply,
@@ -360,6 +419,8 @@ export async function callServerGeminiTeacher({
           teacherMemoryNote: sanitizeDisplayText(String(parsed.teacherMemoryNote || '')).slice(0, 240),
           recentCorrection: sanitizeDisplayText(String(parsed.recentCorrection || '')).trim().slice(0, 180),
           unresolvedQuestion: sanitizeDisplayText(String(parsed.unresolvedQuestion || '')).trim().slice(0, 180),
+          ...(parsed.mockPart != null ? { mockPart: Math.max(1, Math.min(3, Number(parsed.mockPart) || 1)) } : {}),
+          ...(parsed.mockShouldFinish === true ? { mockShouldFinish: true } : {}),
           phraseEvaluation:
             parsed.phraseEvaluated && allowedStatuses.has(ev.status)
               ? {
@@ -370,11 +431,16 @@ export async function callServerGeminiTeacher({
               : null,
         };
       } catch (e) {
-        lastError = e?.isTimeout
-          ? `Timeout (${timeoutMs}ms)`
-          : e?.message || lastError;
-        if (e?.isTimeout) lastStatus = 504;
-        break; // Immediately move to fallback model on timeout/network error
+        if (e?.isTimeout) {
+          lastStatus = 504;
+          if (!llmFailReason) llmFailReason = 'timeout';
+          markModelCooldown(model, 'timeout');
+          lastError = `Timeout (${timeoutMs}ms)`;
+        } else {
+          if (!llmFailReason) llmFailReason = 'network';
+          lastError = e?.message || lastError;
+        }
+        break; // Immediately move to next healthy fallback model
       }
     }
   }
@@ -385,7 +451,75 @@ export async function callServerGeminiTeacher({
     error: lastError || 'Gemini API failed',
     llmAttempts,
     llmFallback: modelList.length > 1,
+    llmFailReason,
   };
+}
+
+export async function callServerIeltsEval({
+  apiKey,
+  transcripts = [],
+  accent = 'british',
+  targetBand = 7.0,
+  mockType = 'taster',
+  topic = 'IELTS Speaking Mock',
+}) {
+  const pack = getLanguagePack('bn__en-ielts');
+  if (typeof pack.buildMockEvaluationPrompt !== 'function') {
+    return { ok: false, status: 500, error: 'IELTS eval prompt unavailable' };
+  }
+  const prompt = pack.buildMockEvaluationPrompt({ transcripts, accent, targetBand, mockType });
+  const models = orderModelsByHealth(SERVER_CHAT_MODELS_SMART).slice(0, 3);
+  let lastStatus = 0;
+  let lastError = '';
+
+  for (let mIdx = 0; mIdx < models.length; mIdx += 1) {
+    const model = models[mIdx];
+    const timeoutMs = mIdx === 0 ? 10000 : 8000;
+    const thinkingConfig = getThinkingConfig(model, false);
+    try {
+      const resp = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              maxOutputTokens: 1100,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+            },
+          }),
+        },
+        timeoutMs
+      );
+      if (!resp.ok) {
+        lastStatus = resp.status;
+        lastError = (await resp.text().catch(() => '')).slice(0, 180);
+        if (resp.status === 401 || resp.status === 403) break;
+        if ([429, 503, 500, 504, 404].includes(resp.status)) markModelCooldown(model, String(resp.status));
+        continue;
+      }
+      const data = await resp.json();
+      const parsed = safeParseJson(extractText(data));
+      if (!parsed || typeof parsed !== 'object') {
+        markModelCooldown(model, 'empty_json');
+        continue;
+      }
+      const report = normalizeIeltsReport(parsed, {
+        mockType,
+        accent,
+        targetBand,
+        topic,
+        transcripts,
+      });
+      return { ok: true, report, model };
+    } catch (e) {
+      lastError = e?.message || lastError;
+      if (e?.isTimeout) markModelCooldown(model, 'timeout');
+    }
+  }
+  return { ok: false, status: lastStatus || 502, error: lastError || 'IELTS evaluation failed' };
 }
 
 function buildServerTtsBody({ model, text, voiceName, style, arabicOnly }) {

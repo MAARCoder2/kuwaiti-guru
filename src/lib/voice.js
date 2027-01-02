@@ -1045,6 +1045,23 @@ export async function requestMicPermission() {
   }
 }
 
+export async function getMicStream() {
+  if (typeof navigator === 'undefined' || !navigator?.mediaDevices?.getUserMedia) {
+    const err = new Error('Audio recording is not supported in this browser.');
+    err.name = 'NotSupportedError';
+    throw err;
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+  });
+  registerStream(stream);
+  return stream;
+}
+
 // ---------- Unified Zero-Leak Press-and-Hold MediaRecorder ----------
 
 function pickBestAudioMimeType() {
@@ -1098,9 +1115,11 @@ export function createAudioRecorder({
   onLevel,
   onRecorderStart,
   onMaxDuration,
+  onSilenceEnd,
   onError,
   maxDurationMs = 25000,
   speechThreshold = 0.018,
+  silenceMs = 2200,
 } = {}) {
   let stream = null;
   let audioCtx = null;
@@ -1113,6 +1132,8 @@ export function createAudioRecorder({
   let startedAt = 0;
   let hasStarted = false;
   let hasSpoken = false;
+  let silenceSince = 0;
+  let silenceFired = false;
   let released = false;
   let chosenMimeType = '';
   let stopPromise = null;
@@ -1215,6 +1236,8 @@ export function createAudioRecorder({
 
     chunks = [];
     hasSpoken = false;
+    silenceSince = 0;
+    silenceFired = false;
     hasStarted = false;
     startedAt = 0;
 
@@ -1252,7 +1275,17 @@ export function createAudioRecorder({
             sumSq += centered * centered;
           }
           const rms = Math.sqrt(sumSq / timeData.length);
-          if (rms > speechThreshold) hasSpoken = true;
+          if (rms > speechThreshold) {
+            hasSpoken = true;
+            silenceSince = 0;
+          } else if (hasSpoken && typeof onSilenceEnd === 'function' && !silenceFired) {
+            if (!silenceSince) silenceSince = Date.now();
+            else if (Date.now() - silenceSince >= Math.max(800, Number(silenceMs) || 2200)) {
+              silenceFired = true;
+              try { onSilenceEnd(); } catch {}
+              return;
+            }
+          }
           const normalized = Math.min(1, Math.max(0.15, rms * 6.5));
           if (onLevel) onLevel(normalized);
           if (rafId) activeRafIds.delete(rafId);

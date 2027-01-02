@@ -16,6 +16,7 @@ import {
 import {
   buildServerSystemPrompt,
   callServerGeminiTeacher,
+  callServerIeltsEval,
   callServerGeminiTts,
   callServerGeminiTtsStream,
   DEFAULT_TUTOR_VOICE,
@@ -75,6 +76,7 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
   const uid = req.user.uid;
   try {
     const {
+      action = 'chat',
       turnId = '',
       spaceId = 'bn__ar-kw',
       message = '',
@@ -88,13 +90,13 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
       recentTurns = [],
       profileSnapshot = null,
       progressSummary = [],
+      ieltsMeta = null,
+      transcripts = [],
+      accent = 'british',
+      targetBand = 7.0,
+      mockType = 'taster',
+      topic = 'IELTS Speaking Mock',
     } = req.body || {};
-
-    const cleanMessage = String(message || '').trim().slice(0, 1000);
-    const cleanAudio = String(audioBase64 || '').trim();
-    if (!cleanMessage && !cleanAudio) {
-      return res.status(400).json({ error: 'EMPTY_INPUT' });
-    }
 
     const byoKey = extractByoGeminiKey(req);
     const useServerKey = !byoKey;
@@ -127,6 +129,51 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
       }
     }
 
+    if (action === 'ielts_eval') {
+      const safeTurnId = String(turnId || `eval_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);
+      const evalRes = await callServerIeltsEval({
+        apiKey,
+        transcripts: Array.isArray(transcripts) ? transcripts : [],
+        accent,
+        targetBand,
+        mockType,
+        topic,
+      });
+      if (!evalRes.ok || !evalRes.report) {
+        const status = evalRes.status === 429 ? 429 : evalRes.status === 401 || evalRes.status === 403 ? 401 : 502;
+        return res.status(status).json({ ok: false, error: evalRes.error || 'IELTS_EVAL_FAILED' });
+      }
+      let quota = null;
+      if (useServerKey) {
+        const chargeRes = await chargeTurnAtomically(uid, safeTurnId);
+        if (chargeRes.exhausted) {
+          return res.status(402).json({
+            error: 'FREE_QUOTA_EXHAUSTED',
+            freeTurnsUsed: FREE_TURNS_LIMIT,
+            freeTurnsLimit: FREE_TURNS_LIMIT,
+            remaining: 0,
+          });
+        }
+        quota = {
+          freeTurnsLimit: chargeRes.freeTurnsLimit,
+          freeTurnsUsed: chargeRes.freeTurnsUsed,
+          remaining: chargeRes.remaining,
+        };
+      }
+      return res.json({
+        ok: true,
+        report: evalRes.report,
+        model: evalRes.model,
+        ...(quota ? { quota } : {}),
+      });
+    }
+
+    const cleanMessage = String(message || '').trim().slice(0, 1000);
+    const cleanAudio = String(audioBase64 || '').trim();
+    if (!cleanMessage && !cleanAudio) {
+      return res.status(400).json({ error: 'EMPTY_INPUT' });
+    }
+
     const systemPrompt = buildServerSystemPrompt({
       spaceId,
       profileSnapshot,
@@ -134,6 +181,7 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
       dayNumber,
       phraseId,
       mode,
+      ieltsMeta,
     });
 
     const aiResult = await callServerGeminiTeacher({
@@ -145,11 +193,18 @@ app.post('/api/teacher/chat', requireAuth, async (req, res) => {
       audioMimeType,
       languageFocus,
       speedMode: speedMode === 'smart' ? 'smart' : 'fast',
+      spaceId,
+      ieltsMeta,
     });
 
     if (!aiResult.ok || !aiResult.banglaReply) {
       const status = aiResult.status === 429 ? 429 : aiResult.status === 401 || aiResult.status === 403 ? 401 : 502;
-      return res.status(status).json({ ok: false, error: aiResult.error || 'AI_TEACHER_ERROR' });
+      return res.status(status).json({
+        ok: false,
+        error: aiResult.error || 'AI_TEACHER_ERROR',
+        llmFailReason: aiResult.llmFailReason || '',
+        llmAttempts: aiResult.llmAttempts || 0,
+      });
     }
 
     if (cleanAudio) {

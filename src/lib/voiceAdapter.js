@@ -1,6 +1,7 @@
 import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry.js';
 import {
   askTeacher,
+  evaluateIeltsMock,
   generateTutorSpeech,
   generateTutorSpeechStream,
   DEFAULT_TUTOR_VOICE,
@@ -38,7 +39,7 @@ export function buildPrioritizedProgressSummary(progressMap, { maxItems = 60, no
 
 /**
  * Pluggable VoiceAdapter Boundary.
- * - Cascade (Default): Audio -> Gemini 3.5 Lite MINIMAL / 3.8 Flash LOW -> Gemini 3.8 TTS Streaming PCM
+ * - Cascade (Default): Audio -> Gemini 3.5 Lite MINIMAL / 3.6 Flash MINIMAL / 3.8 Flash LOW -> Gemini 3.8 TTS Streaming PCM
  * - Live (Optional BYO): Swap in `createLiveVoiceAdapter()` for gemini-live-1 WebSocket
  */
 export function createCascadeVoiceAdapter({
@@ -94,6 +95,7 @@ export function createCascadeVoiceAdapter({
       mode = 'voice_lesson',
       speedMode,
       recentTurns = [],
+      ieltsMeta = null,
       signal = null,
     }) {
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -117,6 +119,7 @@ export function createCascadeVoiceAdapter({
             phraseId,
             mode,
             speedMode: effectiveSpeedMode,
+            ieltsMeta,
             recentTurns: recentTurns.slice(-4),
             profileSnapshot: profile
               ? {
@@ -182,6 +185,7 @@ export function createCascadeVoiceAdapter({
           mode: 'builtin',
           via: 'server',
           geminiError: res.error || 'সার্ভারের সাথে সংযোগ করা যায়নি।',
+          llmFailReason: res.llmFailReason || '',
           quota: res.quota || null,
           llmMs,
         };
@@ -202,6 +206,7 @@ export function createCascadeVoiceAdapter({
         recentTurns,
         geminiKey,
         spaceId: pack.spaceId,
+        ieltsMeta,
         signal,
       });
 
@@ -226,6 +231,51 @@ export function createCascadeVoiceAdapter({
         via: geminiKey ? 'byo' : 'offline',
         llmMs,
       };
+    },
+
+    async evaluateMock({
+      turnId = '',
+      transcripts = [],
+      accent = 'british',
+      targetBand = 7.0,
+      mockType = 'taster',
+      topic = 'IELTS Speaking Mock',
+      signal = null,
+    } = {}) {
+      const { geminiKey, idToken } = await resolveKeyAndToken();
+      if (geminiKey) {
+        return evaluateIeltsMock({
+          apiKey: geminiKey,
+          transcripts,
+          accent,
+          targetBand,
+          mockType,
+          topic,
+          spaceId: pack.spaceId,
+          signal,
+        });
+      }
+      if (idToken) {
+        const res = await callServerTeacherChat({
+          idToken,
+          signal,
+          payload: {
+            action: 'ielts_eval',
+            turnId: turnId || `eval_${Date.now()}`,
+            spaceId: pack.spaceId,
+            transcripts,
+            accent,
+            targetBand,
+            mockType,
+            topic,
+          },
+        });
+        if (res.quotaExhausted) {
+          return { ok: false, quotaExhausted: true, quota: res.quota, error: 'FREE_QUOTA_EXHAUSTED' };
+        }
+        return res;
+      }
+      return { ok: false, error: 'API Key অথবা লগইন প্রয়োজন।' };
     },
 
     async synthesize({ text, turnId = '', arabicOnly = false, voiceName, style, ttsModel, signal }) {

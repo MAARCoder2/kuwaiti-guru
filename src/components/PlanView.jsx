@@ -1,17 +1,28 @@
 import React from 'react';
 import { CheckCircle2, PlayCircle, RotateCcw } from 'lucide-react';
-import { CURRICULUM, WEEKS } from '../data/curriculum';
+import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry';
 
-export default function PlanView({ progressMap, currentDay, onSelectDay }) {
+export default function PlanView({ progressMap, currentDay, spaceId = DEFAULT_SPACE_ID, onSelectDay }) {
+  const pack = getLanguagePack(spaceId);
+  const weeks = pack.weeks || [];
+  const days = pack.days || [];
+  const isIelts = pack.spaceId === 'bn__en-ielts';
+
   return (
     <div className="space-y-6 pb-8">
       <div>
-        <h2 className="text-2xl font-bold text-[#1A2624]">৩০ দিনের কুয়েতি আরবি প্ল্যান</h2>
-        <p className="text-sm text-[#4F635E]">বাজার, বাকালা, জামীয়া ও রেস্টুরেন্টকে কেন্দ্র করে সাজানো সম্পূর্ণ যাত্রা</p>
+        <h2 className="text-2xl font-bold text-[#1A2624]">
+          {isIelts ? '৩০ দিনের IELTS Speaking প্ল্যান' : '৩০ দিনের কুয়েতি আরবি প্ল্যান'}
+        </h2>
+        <p className="text-sm text-[#4F635E]">
+          {isIelts
+            ? 'Part 1, Part 2 Cue Card, Part 3 আলোচনা, উচ্চারণ ও বাস্তব মক টেস্টের পূর্ণাঙ্গ রুটিন'
+            : 'বাজার, বাকালা, জামীয়া ও রেস্টুরেন্টকে কেন্দ্র করে সাজানো সম্পূর্ণ যাত্রা'}
+        </p>
       </div>
 
-      {WEEKS.map((w) => {
-        const weekDays = CURRICULUM.filter((d) => w.days.includes(d.day));
+      {weeks.map((w) => {
+        const weekDays = days.filter((d) => w.days.includes(d.day));
         return (
           <section key={w.week} className="space-y-3">
             <div>

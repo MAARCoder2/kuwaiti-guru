@@ -7,7 +7,11 @@ import {
   acquireInflightGuard,
   releaseInflightGuard,
 } from '../_lib/quota.js';
-import { buildServerSystemPrompt, callServerGeminiTeacher } from '../_lib/gemini.js';
+import {
+  buildServerSystemPrompt,
+  callServerGeminiTeacher,
+  callServerIeltsEval,
+} from '../_lib/gemini.js';
 import { isHallucinatedTranscript, stripTimestampArtifacts } from '../../src/lib/textSafety.js';
 
 export default async function handler(req, res) {
@@ -25,6 +29,7 @@ export default async function handler(req, res) {
 
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const {
+    action = 'chat',
     turnId = '',
     spaceId = 'bn__ar-kw',
     message = '',
@@ -38,18 +43,13 @@ export default async function handler(req, res) {
     recentTurns = [],
     profileSnapshot = null,
     progressSummary = [],
+    ieltsMeta = null,
+    transcripts = [],
+    accent = 'british',
+    targetBand = 7.0,
+    mockType = 'taster',
+    topic = 'IELTS Speaking Mock',
   } = body;
-
-  const cleanMessage = String(message || '').trim().slice(0, 1000);
-  const cleanAudio = String(audioBase64 || '').trim();
-  if (!cleanMessage && !cleanAudio) {
-    return res.status(400).json({ error: 'EMPTY_INPUT' });
-  }
-
-  // Guard against absurdly huge payloads (~6MB base64 max)
-  if (cleanAudio.length > 6 * 1024 * 1024) {
-    return res.status(413).json({ error: 'AUDIO_TOO_LARGE' });
-  }
 
   const byoKey = extractByoGeminiKey(req);
   const useServerKey = !byoKey;
@@ -91,6 +91,57 @@ export default async function handler(req, res) {
       }
     }
 
+    // Metered IELTS Speaking Mock Band Evaluation (requires BYO key or consumes 1 valid turn on server key)
+    if (action === 'ielts_eval') {
+      const safeTurnId = String(turnId || `eval_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);
+      const evalRes = await callServerIeltsEval({
+        apiKey,
+        transcripts: Array.isArray(transcripts) ? transcripts : [],
+        accent,
+        targetBand,
+        mockType,
+        topic,
+      });
+      if (!evalRes.ok || !evalRes.report) {
+        const status = evalRes.status === 429 ? 429 : evalRes.status === 401 || evalRes.status === 403 ? 401 : 502;
+        return res.status(status).json({ ok: false, error: evalRes.error || 'IELTS_EVAL_FAILED' });
+      }
+      let quota = null;
+      if (useServerKey) {
+        const chargeRes = await chargeTurnAtomically(user.uid, safeTurnId);
+        if (chargeRes.exhausted) {
+          return res.status(402).json({
+            error: 'FREE_QUOTA_EXHAUSTED',
+            freeTurnsUsed: FREE_TURNS_LIMIT,
+            freeTurnsLimit: FREE_TURNS_LIMIT,
+            remaining: 0,
+          });
+        }
+        quota = {
+          freeTurnsLimit: chargeRes.freeTurnsLimit,
+          freeTurnsUsed: chargeRes.freeTurnsUsed,
+          remaining: chargeRes.remaining,
+        };
+      }
+      return res.status(200).json({
+        ok: true,
+        report: evalRes.report,
+        model: evalRes.model,
+        ...(quota ? { quota } : {}),
+      });
+    }
+
+    const cleanMessage = String(message || '').trim().slice(0, 1000);
+    const cleanAudio = String(audioBase64 || '').trim();
+    if (!cleanMessage && !cleanAudio) {
+      return res.status(400).json({ error: 'EMPTY_INPUT' });
+    }
+
+    // Guard against absurdly huge payloads (~6MB base64 max)
+    if (cleanAudio.length > 6 * 1024 * 1024) {
+      return res.status(413).json({ error: 'AUDIO_TOO_LARGE' });
+    }
+
     const systemPrompt = buildServerSystemPrompt({
       spaceId,
       profileSnapshot,
@@ -98,6 +149,7 @@ export default async function handler(req, res) {
       dayNumber,
       phraseId,
       mode,
+      ieltsMeta,
     });
 
     const aiResult = await callServerGeminiTeacher({
@@ -109,6 +161,8 @@ export default async function handler(req, res) {
       audioMimeType,
       languageFocus,
       speedMode: speedMode === 'smart' ? 'smart' : 'fast',
+      spaceId,
+      ieltsMeta,
     });
 
     // NEVER decrement free turns on 429, invalid API key, empty output, timeout, or server error!
@@ -118,6 +172,8 @@ export default async function handler(req, res) {
       return res.status(status).json({
         ok: false,
         error: aiResult.error || 'AI_TEACHER_ERROR',
+        llmFailReason: aiResult.llmFailReason || '',
+        llmAttempts: aiResult.llmAttempts || 0,
       });
     }
 

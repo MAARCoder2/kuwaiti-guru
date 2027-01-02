@@ -1,5 +1,5 @@
 import { BN_AR_KW_PACK } from './bn_ar_kw.js';
-import { BN_EN_IELTS_STUB } from './bn_en_ielts.stub.js';
+import { BN_EN_IELTS_PACK } from './bn_en_ielts.js';
 
 export const DEFAULT_NATIVE_LANG = 'bn';
 export const DEFAULT_TARGET_LANG = 'ar-KW';
@@ -11,7 +11,7 @@ export const NATIVE_LANGUAGES = [
 
 export const LANGUAGE_PACKS = {
   [BN_AR_KW_PACK.spaceId]: BN_AR_KW_PACK,
-  [BN_EN_IELTS_STUB.spaceId]: BN_EN_IELTS_STUB,
+  [BN_EN_IELTS_PACK.spaceId]: BN_EN_IELTS_PACK,
 };
 
 export function makeSpaceId(nativeLang = DEFAULT_NATIVE_LANG, targetLang = DEFAULT_TARGET_LANG) {

@@ -37,7 +37,7 @@ export default function SettingsModal({
   quota = null,
   quotaError = '',
   onRefreshQuota,
-  reason = 'manual', // 'manual' | 'exhausted' | 'live_requires_key'
+  reason = 'manual', // 'manual' | 'exhausted' | 'live_requires_key' | 'full_mock_requires_key'
   showLatencyHud = false,
   onToggleLatencyHud,
   speedMode = 'fast',
@@ -46,6 +46,12 @@ export default function SettingsModal({
   onChangeTtsModel,
   voiceName = 'Charon',
   onChangeVoiceName,
+  activeSpaceId = 'bn__ar-kw',
+  onSwitchSpace,
+  ieltsAccent = 'british',
+  onChangeIeltsAccent,
+  ieltsTargetBand = 7.0,
+  onChangeIeltsTargetBand,
   voiceAdapter = null,
   onSave,
   onClose,
@@ -65,6 +71,7 @@ export default function SettingsModal({
   const isExhausted =
     reason === 'exhausted' || (quota && Number(quota.remaining) <= 0 && !geminiKey);
   const isLiveRequiresKey = reason === 'live_requires_key' && !geminiKey;
+  const isFullMockRequiresKey = reason === 'full_mock_requires_key' && !geminiKey;
   const limit = Number(quota?.freeTurnsLimit) || FREE_TURNS_LIMIT;
   const used = Math.min(limit, Math.max(0, Number(quota?.freeTurnsUsed) || (isExhausted ? limit : 0)));
   const remaining = Math.max(0, limit - used);
@@ -201,7 +208,7 @@ export default function SettingsModal({
               <div className="flex items-start gap-2.5">
                 <div
                   className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                    isExhausted || isLiveRequiresKey
+                    isExhausted || isLiveRequiresKey || isFullMockRequiresKey
                       ? 'bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]'
                       : 'bg-[#E3F5EE] text-[#0D5B4B]'
                   }`}
@@ -212,13 +219,15 @@ export default function SettingsModal({
                   <h3 className="text-base sm:text-lg font-bold text-[#1A2624] leading-snug">
                     {isExhausted
                       ? 'দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে'
+                      : isFullMockRequiresKey
+                      ? 'Full Speaking Mock — ফ্রি API কী প্রয়োজন'
                       : isLiveRequiresKey
                       ? 'রিয়েল-টাইম লাইভ মোড (BYO কী)'
                       : 'Google Gemini AI সেটিংস'}
                   </h3>
-                  {!isExhausted && !isLiveRequiresKey && (
+                  {!isExhausted && !isLiveRequiresKey && !isFullMockRequiresKey && (
                     <p className="text-xs text-[#4F635E] mt-0.5">
-                      ভয়েস কোয়ালিটি, গতি ও আনলিমিটেড প্র্যাকটিসের জন্য নিজের কী সেট করুন
+                      ভয়েস কোয়ালিটি, ভাষা স্পেস ও আনলিমিটেড প্র্যাকটিসের জন্য সেটিংস
                     </p>
                   )}
                 </div>
@@ -232,6 +241,66 @@ export default function SettingsModal({
                 <X className="w-4 h-4 text-[#4F635E]" />
               </button>
             </div>
+
+            {/* Compact Language Space Switcher */}
+            {typeof onSwitchSpace === 'function' && (
+              <div className="rounded-2xl p-3 bg-[#FAF9F4] border border-[#E6E0D3] space-y-2">
+                <span className="block text-[11px] font-bold text-[#1A2624]">কোর্স / ভাষা স্পেস</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    { id: 'bn__ar-kw', label: 'কুয়েতি আরবি' },
+                    { id: 'bn__en-ielts', label: 'IELTS ইংরেজি' },
+                  ].map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => onSwitchSpace(sp.id)}
+                      className={`py-2 px-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                        activeSpaceId === sp.id
+                          ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                          : 'bg-white text-[#1A2624] border-[#D8D1C2]'
+                      }`}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
+                {activeSpaceId === 'bn__en-ielts' && (
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <label className="text-[10px] font-bold text-[#4F635E] block mb-0.5">Accent</label>
+                      <select
+                        value={ieltsAccent}
+                        onChange={(e) => onChangeIeltsAccent?.(e.target.value)}
+                        className="w-full rounded-lg border border-[#D8D1C2] bg-white px-2 py-1.5 text-xs font-semibold text-[#1A2624]"
+                      >
+                        <option value="british">British</option>
+                        <option value="american">American</option>
+                        <option value="australian">Australian</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-[#4F635E] block mb-0.5">Target Band</label>
+                      <select
+                        value={ieltsTargetBand}
+                        onChange={(e) => onChangeIeltsTargetBand?.(Number(e.target.value))}
+                        className="w-full rounded-lg border border-[#D8D1C2] bg-white px-2 py-1.5 text-xs font-semibold text-[#1A2624]"
+                      >
+                        {[5.5, 6.0, 6.5, 7.0, 7.5, 8.0].map((b) => (
+                          <option key={b} value={b}>Band {b.toFixed(1)}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isFullMockRequiresKey && (
+              <div className="rounded-2xl px-3.5 py-2.5 border border-[#EEDBB0] bg-[#FDF7E9] text-[#7C5511] text-xs leading-relaxed">
+                Full Speaking Mock (১১–১৪ মিনিট, ~১০–১৪ টার্ন) চালাতে আপনার নিজের ফ্রি Google AI Studio API কী যোগ করুন। <strong>Taster Mock (৩–৪ টার্ন)</strong> আপনার ৩০টি ফ্রি টার্নেই চালু আছে!
+              </div>
+            )}
 
             {isLiveRequiresKey && (
               <div className="rounded-2xl px-3.5 py-2.5 border border-[#EEDBB0] bg-[#FDF7E9] text-[#7C5511] text-xs leading-relaxed">

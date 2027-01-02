@@ -58,6 +58,17 @@ import {
   splitArabicRuns,
   buildHardenedAudioPrompt,
 } from '../src/lib/textSafety.js';
+import {
+  markModelCooldown,
+  clearModelCooldowns,
+  orderModelsByHealth,
+} from '../src/lib/modelHealth.js';
+import {
+  computeIeltsOverallBand,
+  normalizeIeltsReport,
+  serializeCompactIeltsReport,
+  utf8Length,
+} from '../src/lib/ieltsScoring.js';
 
 const t0 = performance.now();
 
@@ -89,7 +100,11 @@ assert.equal(t38?.thinkingLevel, 'LOW', 'gemini-3.8-flash MUST use LOW (rejects 
 assert.equal('thinkingBudget' in (t38 || {}), false, 'Must NEVER pass deprecated thinkingBudget on Gemini 3.8');
 const t35 = buildThinkingConfigForModel('gemini-3.5-flash-lite', true);
 assert.equal(t35?.thinkingLevel, 'MINIMAL', 'gemini-3.5-flash-lite supports MINIMAL for lightweight/fast tasks');
-console.log('PASS 2: Gemini 3.8 thinkingLevel=LOW & gemini-3.5-flash-lite MINIMAL & zero thinkingBudget');
+const t36 = buildThinkingConfigForModel('gemini-3.6-flash', true);
+assert.equal(t36?.thinkingLevel, 'MINIMAL', 'gemini-3.6-flash supports MINIMAL');
+const t4h = buildThinkingConfigForModel('gemini-4-hydrogen', true);
+assert.equal(t4h?.thinkingLevel, 'LOW', 'gemini-4-hydrogen must use LOW');
+console.log('PASS 2: Gemini 3.8/4 thinkingLevel=LOW & 3.5-lite/3.6 MINIMAL & zero thinkingBudget');
 
 // 3. No Deprecated Models & Fast/Smart/Audio/Studio Model Ordering
 const allModels = [
@@ -158,12 +173,18 @@ assert.equal(kw.direction, 'rtl');
 assert.equal(kw.comingSoon, false);
 assert.equal(kw.voiceConfig.voiceName, 'Charon');
 assert.equal(kw.voiceConfig.ttsModel, 'gemini-3.8-flash-tts');
+assert.ok(Array.isArray(kw.weeks) && kw.weeks.length === 4, 'Kuwaiti pack must expose 4 weeks');
 const ielts = getLanguagePack('bn__en-ielts');
 assert.equal(ielts.direction, 'ltr');
-assert.equal(ielts.comingSoon, true);
+assert.equal(ielts.comingSoon, false, 'Phase 3 IELTS pack must be active');
+assert.equal(ielts.supportsHarakat, false, 'IELTS pack must disable Arabic Harakat');
+assert.equal(ielts.days.length, 30, 'IELTS pack must have 30 Speaking days');
+assert.ok(Array.isArray(ielts.weeks) && ielts.weeks.length === 4, 'IELTS pack must expose 4 weeks');
 assert.equal(ielts.rubric.type, 'ielts_speaking_band_1_9');
-assert.equal(ielts.examParts.length, 3);
 assert.equal(listAvailableTargetLangs('bn').length, 2);
+// Ensure Kuwaiti pack remains isolated
+assert.equal(getLanguagePack('bn__ar-kw').supportsHarakat, true);
+assert.equal(getLanguagePack('bn__ar-kw').teacherName, 'উস্তাদ কুয়েতি');
 const sysPrompt = kw.buildSystemPrompt({
   profile: { displayName: 'রাকিব', arabicLevel: 'quran_reader' },
   dayLesson: { day: 1, titleBn: 'পরিচয়' },
@@ -291,7 +312,10 @@ assert.ok(voiceCode.includes('mediaRecorder.start(100)'), 'createAudioRecorder m
 const chatApiCode = fs.readFileSync(path.resolve(process.cwd(), 'api/teacher/chat.js'), 'utf8');
 assert.ok(chatApiCode.includes('acquireInflightGuard'), 'api/teacher/chat.js must enforce Redis inflight guard near 30/30');
 assert.ok(chatApiCode.includes('AUDIO_UNCLEAR') && chatApiCode.includes('422'), 'api/teacher/chat.js must return 422 AUDIO_UNCLEAR before charging');
-assert.ok(chatApiCode.indexOf('AUDIO_UNCLEAR') < chatApiCode.indexOf('chargeTurnAtomically('), '422 check must run BEFORE chargeTurnAtomically');
+assert.ok(
+  chatApiCode.indexOf('AUDIO_UNCLEAR') < chatApiCode.lastIndexOf('chargeTurnAtomically('),
+  '422 check must run BEFORE chat chargeTurnAtomically'
+);
 assert.ok(fs.existsSync(path.resolve(process.cwd(), 'api/teacher/tts-stream.js')), 'api/teacher/tts-stream.js must exist');
 const serverCode = fs.readFileSync(path.resolve(process.cwd(), 'server.js'), 'utf8');
 assert.ok(serverCode.includes('/api/teacher/tts-stream'), 'server.js must mirror /api/teacher/tts-stream route');
@@ -330,5 +354,44 @@ const rewriteSrc = vercelCfg.rewrites?.[0]?.source || '';
 assert.ok(rewriteSrc.includes('api'), 'vercel.json rewrite must exclude /api/*');
 console.log('PASS 12: vercel.json excludes /api/* from SPA rewrite');
 
+// 13. Phase 3 IELTS Deterministic Band Scoring & Compact Persistence (<= 380 / 370 UTF-8 bytes)
+assert.equal(computeIeltsOverallBand(6, 6, 6.5, 6.5), 6.5, 'Official IELTS rounding: 6.25 -> 6.5');
+assert.equal(computeIeltsOverallBand(7, 6.5, 6.5, 7), 7, 'Official IELTS rounding: 6.75 -> 7.0');
+assert.equal(computeIeltsOverallBand(6, 6, 6, 6.5), 6, 'Official IELTS rounding: 6.125 -> 6.0');
+const normalizedReport = normalizeIeltsReport(
+  {
+    overallBand: 9.0, // must be IGNORED!
+    fluencyCoherence: { band: 6, evidence: 'I like it', fixBn: 'আরও বড় করুন', fixEn: 'I really enjoy it because...' },
+    lexicalResource: { band: 6, evidence: 'very good', fixBn: 'স্বাভাবিক শব্দ ব্যবহার করুন', fixEn: 'remarkably welcoming' },
+    grammaticalRange: { band: 6.5, evidence: 'I go yesterday', fixBn: 'পাস্ট টেন্স ঠিক করুন', fixEn: 'I went there yesterday' },
+    pronunciation: { band: 6.5, evidence: 'clear overall', fixBn: 'th স্পষ্ট করুন', fixEn: 'think /θɪŋk/' },
+    templateWarning: '',
+  },
+  { mockType: 'taster', accent: 'british', targetBand: 7.0 }
+);
+assert.equal(normalizedReport.overallBand, 6.5, 'normalizeIeltsReport must NEVER trust LLM overallBand');
+const compactJson = serializeCompactIeltsReport(normalizedReport);
+const compactBytes = utf8Length(compactJson);
+assert.ok(compactBytes <= 370, `Compact IELTS report must fit store.js 370B cap, got ${compactBytes}B`);
+assert.ok(compactBytes <= 380, `Compact IELTS report must be <=380B, got ${compactBytes}B`);
+console.log(`PASS 13: IELTS deterministic band rounding + compact persistence (${compactBytes}B <= 370B)`);
+
+// 14. Phase 3 modelHealth 60s Cooldown Failover & server.js / chat.js Sync
+clearModelCooldowns();
+const baseNow = 1000000;
+markModelCooldown('gemini-3.8-flash', '429', null, baseNow);
+const reordered = orderModelsByHealth(['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'], baseNow + 1000);
+assert.equal(reordered[0], 'gemini-3.6-flash', '429-cooled model must move behind healthy models during 60s TTL');
+assert.equal(reordered[reordered.length - 1], 'gemini-3.8-flash');
+const afterCooldown = orderModelsByHealth(['gemini-3.8-flash', 'gemini-3.6-flash'], baseNow + 61000);
+assert.equal(afterCooldown[0], 'gemini-3.8-flash', 'Model must recover immediately after 60s cooldown');
+clearModelCooldowns();
+assert.ok(chatApiCode.includes("action === 'ielts_eval'"), 'api/teacher/chat.js must support metered ielts_eval');
+assert.ok(serverCode.includes("action === 'ielts_eval'"), 'server.js must mirror metered ielts_eval');
+assert.ok(chatApiCode.includes('llmFailReason') && serverCode.includes('llmFailReason'), 'chat.js and server.js must return llmFailReason');
+const geminiLibCode = fs.readFileSync(path.resolve(process.cwd(), 'api/_lib/gemini.js'), 'utf8');
+assert.ok(geminiLibCode.includes('markModelCooldown') && geminiLibCode.includes('orderModelsByHealth'), 'api/_lib/gemini.js must use modelHealth cooldown failover');
+console.log('PASS 14: modelHealth 60s 429 cooldown failover + server.js / chat.js IELTS eval sync');
+
 const elapsed = Math.round(performance.now() - t0);
-console.log(`ALL MOBILE BUG-FIX EVAL SMOKE CHECKS PASSED in ${elapsed}ms`);
+console.log(`ALL PHASE 3 EVAL SMOKE CHECKS PASSED in ${elapsed}ms`);

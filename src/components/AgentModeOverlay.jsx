@@ -12,27 +12,29 @@ function toBn(n) {
 function shortModelLabel(model = '') {
   const m = String(model || '').toLowerCase();
   if (m.includes('3.8-flash')) return '3.8-flash';
+  if (m.includes('3.6-flash')) return '3.6-flash';
   if (m.includes('3.5-flash-lite')) return '3.5-lite';
   if (m.includes('4-hydrogen')) return '4-hydro';
   return m ? m.replace(/^models\//, '').replace(/^gemini-/, '') : '';
 }
 
-function getStatusLabel(state, talkMode, agentEngineMode, liveMuted) {
+function getStatusLabel(state, talkMode, agentEngineMode, liveMuted, teacherName = 'উস্তাদ কুয়েতি', isIeltsMock = false) {
   if (agentEngineMode === 'live') {
     if (liveMuted) return 'মাইক মিউট করা আছে';
     if (state === 'thinking' || state === 'arming') return 'লাইভ সংযোগ তৈরি হচ্ছে...';
-    if (state === 'speaking') return 'উস্তাদ কুয়েতি বলছেন (কথা বললে থামবেন)...';
-    if (state === 'listening') return 'লাইভ শুনছি... সরাসরি বাংলা বা কুয়েতি বলুন';
+    if (state === 'speaking') return `${teacherName} বলছেন (কথা বললে থামবেন)...`;
+    if (state === 'listening') return isIeltsMock ? 'Listening live... speak in English' : 'লাইভ শুনছি... সরাসরি কথা বলুন';
     return 'লাইভ সেশন শুরু করতে প্রস্তুত';
   }
   if (state === 'arming') return 'মাইক তৈরি হচ্ছে...';
   if (state === 'listening') {
+    if (talkMode === 'hands_free') return isIeltsMock ? 'Listening... (auto-sends after 2.2s pause)' : 'শুনছি — ২.২s চুপ থাকলে অটো-পাঠাবে';
     return talkMode === 'tap'
       ? 'শুনছি — এখন বলুন! শেষ হলে আবার ট্যাপ করুন'
       : 'শুনছি — এখন বলুন! শেষ হলে আঙুল ছাড়ুন';
   }
-  if (state === 'thinking') return 'উস্তাদ কুয়েতি শুনছেন ও ভাবছেন...';
-  if (state === 'speaking') return 'উস্তাদ কুয়েতি উত্তর দিচ্ছেন...';
+  if (state === 'thinking') return `${teacherName} শুনছেন ও ভাবছেন...`;
+  if (state === 'speaking') return `${teacherName} উত্তর দিচ্ছেন...`;
   return talkMode === 'tap' ? 'কথা বলতে আইকনে একবার ট্যাপ করুন' : 'কথা বলতে চেপে ধরে রাখুন';
 }
 
@@ -59,13 +61,21 @@ export function AgentModeOverlay({
   state = 'idle',
   language = 'bn',
   onLanguageChange,
+  isIelts = false,
+  teacherName = 'উস্তাদ কুয়েতি',
+  ieltsPracticeMode = '', // 'taster' | 'full_mock' | 'pronunciation' | 'voice_lesson' | ''
+  ieltsMockPart = 1,
+  ieltsMockTurn = 1,
+  ieltsMockMaxTurns = 4,
+  onFinishIeltsMock,
+  onExitHandsFree,
   agentEngineMode = 'cascade', // 'cascade' | 'live'
   onAgentEngineModeChange,
   liveMuted = false,
   onToggleLiveMute,
   onRestartLive,
   onEndLive,
-  talkMode = 'hold', // 'hold' | 'tap'
+  talkMode = 'hold', // 'hold' | 'tap' | 'hands_free'
   onTalkModeChange,
   micStatus = 'prompt', // 'prompt' | 'granted' | 'denied' | 'unsupported'
   onRequestMic,
@@ -109,6 +119,7 @@ export function AgentModeOverlay({
   if (!isOpen) return null;
 
   const isLive = agentEngineMode === 'live';
+  const isIeltsMock = isIelts && (ieltsPracticeMode === 'taster' || ieltsPracticeMode === 'full_mock');
   const needsMicSetup =
     !isLive &&
     state === 'idle' &&
@@ -131,14 +142,14 @@ export function AgentModeOverlay({
       : '';
 
   const statusHint = getStatusHint(state, agentEngineMode);
-  const isTapMode = talkMode === 'tap';
+  const isTapMode = talkMode === 'tap' || talkMode === 'hands_free';
 
   const overlayContent = (
     <div
       className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-[#FAF9F4]/98 backdrop-blur-md p-5 sm:p-6 overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-label="উস্তাদ কুয়েতি এজেন্ট মোড"
+      aria-label={`${teacherName} এজেন্ট মোড`}
     >
       {/* Top Bar */}
       <div className="w-full max-w-md flex flex-col gap-2">
@@ -146,8 +157,13 @@ export function AgentModeOverlay({
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-[#0D5B4B]/10 text-[#0D5B4B]">
               {isLive && <span className="w-2 h-2 rounded-full bg-[#2ED8A7] animate-pulse" />}
-              উস্তাদ কুয়েতি
+              {isIeltsMock ? 'IELTS Examiner' : teacherName}
             </span>
+            {isIeltsMock && (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0]" dir="ltr">
+                Part {ieltsMockPart} · {ieltsMockTurn}/{ieltsMockMaxTurns}
+              </span>
+            )}
             {voiceBadgeText && (
               <span
                 className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
@@ -273,14 +289,47 @@ export function AgentModeOverlay({
         )}
 
         <p className="mt-2 text-sm font-bold tracking-wide text-[#0D5B4B]">
-          {getStatusLabel(state, talkMode, agentEngineMode, liveMuted)}
+          {getStatusLabel(state, talkMode, agentEngineMode, liveMuted, teacherName, isIeltsMock)}
         </p>
+
+        {/* Visible Hands-Free & Mock Action Controls */}
+        {!isLive && (talkMode === 'hands_free' || isIeltsMock) && (
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+            {talkMode === 'hands_free' && state === 'listening' && (
+              <button
+                type="button"
+                onClick={() => onTapToggle?.()}
+                className="px-3.5 py-1.5 rounded-full bg-[#0D5B4B] text-white text-xs font-bold shadow-xs cursor-pointer"
+              >
+                আমি শেষ করেছি (Next)
+              </button>
+            )}
+            {talkMode === 'hands_free' && typeof onExitHandsFree === 'function' && (
+              <button
+                type="button"
+                onClick={onExitHandsFree}
+                className="px-3.5 py-1.5 rounded-full bg-[#F4F0E5] border border-[#D8D1C2] text-[#1A2624] text-xs font-bold cursor-pointer"
+              >
+                Hands-Free বন্ধ করুন
+              </button>
+            )}
+            {isIeltsMock && typeof onFinishIeltsMock === 'function' && state !== 'thinking' && (
+              <button
+                type="button"
+                onClick={onFinishIeltsMock}
+                className="px-3.5 py-1.5 rounded-full bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-xs font-bold cursor-pointer"
+              >
+                Finish &amp; Score
+              </button>
+            )}
+          </div>
+        )}
 
         {statusHint && !errorMessage && !noticeMessage && !needsMicSetup && (
           <p className="mt-1 text-xs text-[#4F635E]">{statusHint}</p>
         )}
 
-        {/* Optional Latency HUD (shows model, retries, and TTFA separately!) */}
+        {/* Optional Latency HUD (shows model, retries, fail reason, and TTFA separately!) */}
         {showLatencyHud && latencyMetrics && !isLive && (
           <div className="mt-2 inline-flex flex-wrap justify-center items-center gap-x-2 gap-y-0.5 px-3 py-1 rounded-full bg-[#EFEAE0] border border-[#D8D1C2] text-[10px] font-mono text-[#1A2624]">
             <Gauge className="w-3 h-3 text-[#0D5B4B]" />
@@ -296,6 +345,9 @@ export function AgentModeOverlay({
             )}
             {Number(latencyMetrics.llmAttempts) > 1 && (
               <span className="text-[#7C5511] font-bold">retry:{latencyMetrics.llmAttempts}</span>
+            )}
+            {latencyMetrics.llmFailReason && (
+              <span className="text-[#9E2A2B] font-bold">{latencyMetrics.llmFailReason}→fallback</span>
             )}
             {latencyMetrics.cacheHit && <span className="text-[#1D9A78] font-bold">⚡ক্যাশ</span>}
           </div>
@@ -350,7 +402,7 @@ export function AgentModeOverlay({
             <p className="font-semibold leading-relaxed">
               {errorType === 'quota_exhausted'
                 ? 'দারুণ প্র্যাকটিস হয়েছে! আপনার ৩০টি ফ্রি ভয়েস টার্ন শেষ হয়েছে। আনলিমিটেড চালিয়ে যেতে ফ্রি Gemini API কী যোগ করুন।'
-                : errorMessage || 'বাংলা ও কুয়েতি আরবি ভয়েস সরাসরি বুঝতে একটি ফ্রি Gemini API কী প্রয়োজন।'}
+                : errorMessage || 'ভয়েস সরাসরি বুঝতে একটি ফ্রি Gemini API কী প্রয়োজন।'}
             </p>
             {onOpenSettings && (
               <button
@@ -408,24 +460,24 @@ export function AgentModeOverlay({
             </div>
           )}
 
-        {/* Live Arabic + Bangla Subtitle Card */}
+        {/* Subtitle Card: IELTS LTR English vs Kuwaiti Arabic Harakat + Bangla */}
         {(arabicSubtitle || banglaSubtitle) && (isLive || state !== 'listening') && (
           <div className="mt-4 w-full rounded-2xl bg-white/90 border border-[#E6E0D3] px-5 py-4 shadow-sm max-h-[32vh] overflow-y-auto">
-            {arabicSubtitle && (
-              <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
-                {sanitizeDisplayText(arabicSubtitle)}
-              </p>
-            )}
-            {!isLive && (arabicSubtitle || banglaTextForReplay) && (
-              <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
-                {arabicSubtitle && onReplayArabic && (
-                  <>
+            {isIelts ? (
+              <div className="space-y-2 text-left" dir="ltr">
+                {arabicSubtitle && (
+                  <p className="text-base sm:text-lg font-bold text-[#0D5B4B] leading-relaxed">
+                    {sanitizeDisplayText(arabicSubtitle)}
+                  </p>
+                )}
+                {!isLive && arabicSubtitle && onReplayArabic && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
                     <button
                       type="button"
                       onClick={() => onReplayArabic(sanitizeDisplayText(arabicSubtitle), false, arabicPlainSubtitle)}
                       className="px-3.5 py-1.5 rounded-full bg-[#0D5B4B] text-white text-xs font-bold hover:bg-[#094438] active:scale-95 transition cursor-pointer"
                     >
-                      🔊 আরবি শুনুন
+                      🔊 শুনুন
                     </button>
                     <button
                       type="button"
@@ -434,35 +486,71 @@ export function AgentModeOverlay({
                     >
                       🐢 ধীরে শুনুন
                     </button>
-                  </>
+                  </div>
                 )}
-                {banglaTextForReplay && onReplayBangla && hasBanglaTts && (
-                  <button
-                    type="button"
-                    onClick={() => onReplayBangla(banglaTextForReplay)}
-                    className="px-3.5 py-1.5 rounded-full bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0] text-xs font-bold hover:bg-[#F7EBCC] active:scale-95 transition cursor-pointer"
-                  >
-                    🔊 বাংলা
-                  </button>
+                {/* Hide Bangla coaching text strictly during Mock mode (Decision 4ক) */}
+                {!isIeltsMock && banglaSubtitle && (
+                  <p className="text-sm text-[#1A2624] leading-relaxed whitespace-pre-line" dir="auto">
+                    {sanitizeDisplayText(banglaSubtitle)}
+                  </p>
                 )}
               </div>
-            )}
-            {banglaSubtitle && (
-              <MixedText
-                text={banglaSubtitle}
-                className="mt-2.5 text-sm text-[#1A2624] leading-relaxed whitespace-pre-line"
-              />
-            )}
-            {!isLive && !hasBanglaTts && banglaSubtitle && (
-              <p className="mt-2 text-[11px] text-[#7C5511]">
-                (এই ফোনে বাংলা ভয়েস প্যাক ইনস্টল নেই — তাই আরবি ভয়েসে ও বাংলা লেখায় দেখানো হচ্ছে)
-              </p>
+            ) : (
+              <>
+                {arabicSubtitle && (
+                  <p className="font-arabic text-2xl font-bold text-[#0D5B4B] leading-relaxed" dir="rtl">
+                    {sanitizeDisplayText(arabicSubtitle)}
+                  </p>
+                )}
+                {!isLive && (arabicSubtitle || banglaTextForReplay) && (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                    {arabicSubtitle && onReplayArabic && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onReplayArabic(sanitizeDisplayText(arabicSubtitle), false, arabicPlainSubtitle)}
+                          className="px-3.5 py-1.5 rounded-full bg-[#0D5B4B] text-white text-xs font-bold hover:bg-[#094438] active:scale-95 transition cursor-pointer"
+                        >
+                          🔊 আরবি শুনুন
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onReplayArabic(sanitizeDisplayText(arabicSubtitle), true, arabicPlainSubtitle)}
+                          className="px-3.5 py-1.5 rounded-full bg-[#F4F0E5] text-[#0D5B4B] border border-[#E5DEC9] text-xs font-bold hover:bg-[#EAE3D2] active:scale-95 transition cursor-pointer"
+                        >
+                          🐢 ধীরে শুনুন
+                        </button>
+                      </>
+                    )}
+                    {banglaTextForReplay && onReplayBangla && hasBanglaTts && (
+                      <button
+                        type="button"
+                        onClick={() => onReplayBangla(banglaTextForReplay)}
+                        className="px-3.5 py-1.5 rounded-full bg-[#FDF7E9] text-[#7C5511] border border-[#EEDBB0] text-xs font-bold hover:bg-[#F7EBCC] active:scale-95 transition cursor-pointer"
+                      >
+                        🔊 বাংলা
+                      </button>
+                    )}
+                  </div>
+                )}
+                {banglaSubtitle && (
+                  <MixedText
+                    text={banglaSubtitle}
+                    className="mt-2.5 text-sm text-[#1A2624] leading-relaxed whitespace-pre-line"
+                  />
+                )}
+                {!isLive && !hasBanglaTts && banglaSubtitle && (
+                  <p className="mt-2 text-[11px] text-[#7C5511]">
+                    (এই ফোনে বাংলা ভয়েস প্যাক ইনস্টল নেই — তাই আরবি ভয়েসে ও বাংলা লেখায় দেখানো হচ্ছে)
+                  </p>
+                )}
+              </>
             )}
           </div>
         )}
       </div>
 
-      {/* Bottom Controls: Talk Mode Toggle (Hold | Tap, Cascade only) + Language Focus Pill */}
+      {/* Bottom Controls: Talk Mode Toggle + Language Focus Pill (Arabic only when !isIelts) */}
       <div className="w-full max-w-md flex flex-col items-center gap-2 pb-1">
         {!isLive && typeof onTalkModeChange === 'function' && (
           <div className="inline-flex bg-[#EFEAE0] p-0.5 rounded-full border border-[#D8D1C2]">
@@ -484,29 +572,42 @@ export function AgentModeOverlay({
             >
               ট্যাপ করে বলুন
             </button>
+            {isIelts && (
+              <button
+                type="button"
+                onClick={() => onTalkModeChange('hands_free')}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer ${
+                  talkMode === 'hands_free' ? 'bg-white text-[#0D5B4B] shadow-xs' : 'text-[#4F635E]'
+                }`}
+              >
+                Hands-Free
+              </button>
+            )}
           </div>
         )}
 
-        <div className="inline-flex bg-[#F4F0E5] p-1 rounded-full border border-[#E5DEC9]">
-          <button
-            type="button"
-            onClick={() => onLanguageChange('ar')}
-            className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
-              language === 'ar' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4F635E]'
-            }`}
-          >
-            আরবি প্র্যাকটিস
-          </button>
-          <button
-            type="button"
-            onClick={() => onLanguageChange('bn')}
-            className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
-              language === 'bn' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4F635E]'
-            }`}
-          >
-            বাংলা + আরবি
-          </button>
-        </div>
+        {!isIelts && (
+          <div className="inline-flex bg-[#F4F0E5] p-1 rounded-full border border-[#E5DEC9]">
+            <button
+              type="button"
+              onClick={() => onLanguageChange('ar')}
+              className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
+                language === 'ar' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4F635E]'
+              }`}
+            >
+              আরবি প্র্যাকটিস
+            </button>
+            <button
+              type="button"
+              onClick={() => onLanguageChange('bn')}
+              className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
+                language === 'bn' ? 'bg-[#0D5B4B] text-white shadow-sm' : 'text-[#4F635E]'
+              }`}
+            >
+              বাংলা + আরবি
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

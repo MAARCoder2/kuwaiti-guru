@@ -101,6 +101,22 @@ export default function OnboardingWizard({
     workContext: initialProfile?.workContext || '',
   });
 
+  const [ieltsTargetBand, setIeltsTargetBand] = useState(() => {
+    try {
+      return Number(localStorage.getItem('ielts_target_band_v1')) || 7.0;
+    } catch {
+      return 7.0;
+    }
+  });
+  const [ieltsAccent, setIeltsAccent] = useState(() => {
+    try {
+      return localStorage.getItem('ielts_accent_v1') || 'british';
+    } catch {
+      return 'british';
+    }
+  });
+  const isIelts = form.targetLang === 'en-IELTS';
+
   const nativeLangs = listNativeLangs();
   const targetLangs = listAvailableTargetLangs(form.nativeLang);
 
@@ -119,6 +135,11 @@ export default function OnboardingWizard({
 
   const handleFinish = () => {
     if (saving) return;
+    try {
+      localStorage.setItem('ielts_target_band_v1', String(ieltsTargetBand));
+      localStorage.setItem('ielts_accent_v1', String(ieltsAccent));
+    } catch {}
+
     const challengeLabel = CHALLENGES.find((c) => c.id === form.mainChallenge)?.label || '';
     const scenarioLabels = form.focusScenarios
       .map((s) => SCENARIO_OPTIONS.find((o) => o.id === s)?.label)
@@ -126,9 +147,10 @@ export default function OnboardingWizard({
       .join(', ');
     const safeName = truncateUtf8Bytes(form.displayName.trim() || 'বন্ধু', 72) || 'বন্ধু';
     const timeLabel = TIME_SLOTS.find((t) => t.id === form.preferredTimeSlot)?.label || '';
-    const rawMemory =
-      initialProfile?.teacherMemory ||
-      `${safeName} প্রতিদিন ${form.dailyMinutes} মিনিট (${timeLabel}) পড়বে। লক্ষ্য: ${scenarioLabels}। দুর্বলতা: ${challengeLabel}।`;
+    const rawMemory = isIelts
+      ? `${safeName} IELTS Speaking প্রস্তুতি নিচ্ছে (টার্গেট Band ${ieltsTargetBand}, অ্যাকসেন্ট: ${ieltsAccent})। প্রতিদিন ${form.dailyMinutes} মিনিট (${timeLabel})।`
+      : initialProfile?.teacherMemory ||
+        `${safeName} প্রতিদিন ${form.dailyMinutes} মিনিট (${timeLabel}) পড়বে। লক্ষ্য: ${scenarioLabels}। দুর্বলতা: ${challengeLabel}।`;
 
     const activeSpaceId = makeSpaceId(form.nativeLang, form.targetLang) || DEFAULT_SPACE_ID;
     const existingSpace = initialProfile?.spaces?.[activeSpaceId] || {};
@@ -215,7 +237,11 @@ export default function OnboardingWizard({
                 {step === 0 && (
                   <>
                     <h2 className="text-xl font-bold text-[#1A2624]">আসসালামু আলাইকুম! প্রথমে পরিচয় হোক</h2>
-                    <p className="text-sm text-[#4F635E]">আমি আপনাকে কী নামে ডাকব এবং কুয়েত যাত্রার আর কত দিন বাকি?</p>
+                    <p className="text-sm text-[#4F635E]">
+                      {isIelts
+                        ? 'আপনার নাম, টার্গেট ব্যান্ড ও পছন্দের অ্যাকসেন্ট নির্বাচন করুন।'
+                        : 'আমি আপনাকে কী নামে ডাকব এবং কুয়েত যাত্রার আর কত দিন বাকি?'}
+                    </p>
                   </>
                 )}
                 {step === 1 && (
@@ -226,8 +252,14 @@ export default function OnboardingWizard({
                 )}
                 {step === 2 && (
                   <>
-                    <h2 className="text-xl font-bold text-[#1A2624]">আরবি জানার অবস্থা ও মূল লক্ষ্য</h2>
-                    <p className="text-sm text-[#4F635E]">কোন জায়গায় সবচেয়ে বেশি কথা বলতে হবে তা নির্বাচন করুন।</p>
+                    <h2 className="text-xl font-bold text-[#1A2624]">
+                      {isIelts ? 'আপনার বর্তমান প্রস্তুতি ও লক্ষ্য' : 'আরবি জানার অবস্থা ও মূল লক্ষ্য'}
+                    </h2>
+                    <p className="text-sm text-[#4F635E]">
+                      {isIelts
+                        ? 'আপনার বর্তমান অভিজ্ঞতা ও যে পরিবেশে ইংরেজি বলবেন তা নির্বাচন করুন।'
+                        : 'কোন জায়গায় সবচেয়ে বেশি কথা বলতে হবে তা নির্বাচন করুন।'}
+                    </p>
                   </>
                 )}
                 {step === 3 && (
@@ -239,7 +271,11 @@ export default function OnboardingWizard({
                 {step === 4 && (
                   <>
                     <h2 className="text-xl font-bold text-[#0D5C4B]">দারুণ! আমি আপনার সব তথ্য বুঝে নিয়েছি</h2>
-                    <p className="text-sm text-[#4F635E]">এবার আপনার ব্যক্তিগত ৩০ দিনের কুয়েতি ভয়েস ক্লাস শুরু করা যাক।</p>
+                    <p className="text-sm text-[#4F635E]">
+                      {isIelts
+                        ? 'এবার আপনার ব্যক্তিগত ৩০ দিনের IELTS Speaking ক্লাস শুরু করা যাক।'
+                        : 'এবার আপনার ব্যক্তিগত ৩০ দিনের কুয়েতি ভয়েস ক্লাস শুরু করা যাক।'}
+                    </p>
                   </>
                 )}
               </div>
@@ -253,14 +289,14 @@ export default function OnboardingWizard({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-bold text-[#0D5B4B]">
                       <Globe className="w-3.5 h-3.5" />
-                      আপনার শেখার ভাষা (আগেই সেট করা আছে)
+                      আপনার শেখার ভাষা নির্বাচন করুন
                     </div>
                     <span className="px-2 py-0.5 rounded-full bg-[#E3F5EE] border border-[#B5DFD2] text-[#0D5B4B] text-[10px] font-bold">
-                      সক্রিয়
+                      ২টি কোর্স চালু
                     </span>
                   </div>
                   <p className="text-[11px] text-[#4F635E] leading-relaxed">
-                    এখন <strong className="text-[#1A2624]">বাংলা → কুয়েতি আরবি</strong> কোর্সটি চালু আছে — এগুলো পরিবর্তন করতে হবে না। ভবিষ্যতে IELTS ইংরেজি ও আরও ভাষা যোগ হবে।
+                    <strong className="text-[#1A2624]">কুয়েতি আরবি</strong> অথবা <strong className="text-[#1A2624]">IELTS Speaking</strong> — যেকোনোটি বেছে নিন। পরে হেডার বা সেটিংস থেকেও বদলাতে পারবেন।
                   </p>
                   <div className="grid sm:grid-cols-2 gap-2">
                     {nativeLangs.map((nat) => (
@@ -291,7 +327,7 @@ export default function OnboardingWizard({
                               ? 'bg-[#F4F0E5]/70 border-[#D8D1C2] text-[#4F635E] opacity-75 cursor-not-allowed'
                               : active
                               ? 'bg-[#0D5B4B] text-white border-[#0D5B4B] shadow-sm cursor-pointer'
-                              : 'bg-white border-[#D8D1C2] text-[#1A2624] cursor-pointer'
+                              : 'bg-white border-[#D8D1C2] text-[#1A2624] cursor-pointer hover:border-[#0D5B4B]'
                           }`}
                         >
                           <span className="text-xs font-bold">{pack.labelBn}</span>
@@ -323,41 +359,91 @@ export default function OnboardingWizard({
                     className="w-full px-4 py-3 rounded-xl border border-[#D8D1C2] bg-[#FBF9F4] focus:outline-none focus:ring-2 focus:ring-[#0D5C4B]/30 focus:border-[#0D5C4B] text-base"
                   />
                 </div>
-                <div>
-                  <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">কুয়েতে যাওয়ার আর কত দিন বাকি?</label>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2.5">
-                    {[
-                      { v: 15, l: '১৫ দিন' },
-                      { v: 30, l: '১ মাস (৩০ দিন)' },
-                      { v: 60, l: '২ মাস' },
-                      { v: 0, l: 'কুয়েতেই আছি' },
-                    ].map((opt) => (
-                      <button
-                        key={opt.v}
-                        type="button"
-                        onClick={() => setForm({ ...form, daysUntilTravel: opt.v })}
-                        className={`px-3 py-2.5 rounded-xl border text-sm font-semibold transition cursor-pointer ${
-                          Number(form.daysUntilTravel) === opt.v
-                            ? 'bg-[#0D5C4B] text-white border-[#0D5C4B]'
-                            : 'bg-white border-[#D8D1C2] text-[#1A2624] hover:border-[#0D5C4B]'
-                        }`}
-                      >
-                        {opt.l}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">কুয়েতে কী ধরনের কাজ/রুটিন হবে? (ঐচ্ছিক)</label>
-                  <input
-                    type="text"
-                    maxLength={180}
-                    value={form.workContext}
-                    onChange={(e) => setForm({ ...form, workContext: e.target.value })}
-                    placeholder="যেমন: সুপারমার্কেটে কাজ, নিজে বাজার করা, রেস্টুরেন্টে খাওয়া..."
-                    className="w-full px-4 py-3 rounded-xl border border-[#D8D1C2] bg-[#FBF9F4] focus:outline-none focus:ring-2 focus:ring-[#0D5C4B]/30 focus:border-[#0D5C4B] text-sm"
-                  />
-                </div>
+
+                {isIelts ? (
+                  <>
+                    <div>
+                      <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">আপনার টার্গেট IELTS Speaking ব্যান্ড</label>
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                        {[5.5, 6.0, 6.5, 7.0, 7.5, 8.0].map((band) => (
+                          <button
+                            key={band}
+                            type="button"
+                            onClick={() => setIeltsTargetBand(band)}
+                            className={`px-2 py-2.5 rounded-xl border text-sm font-bold transition cursor-pointer ${
+                              Number(ieltsTargetBand) === band
+                                ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                                : 'bg-white border-[#D8D1C2] text-[#1A2624] hover:border-[#0D5B4B]'
+                            }`}
+                          >
+                            {band.toFixed(1)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">এক্সামিনার অ্যাকসেন্ট পছন্দ</label>
+                      <div className="grid grid-cols-3 gap-2">
+                        {[
+                          { id: 'british', l: 'British' },
+                          { id: 'american', l: 'American' },
+                          { id: 'australian', l: 'Australian' },
+                        ].map((acc) => (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            onClick={() => setIeltsAccent(acc.id)}
+                            className={`px-3 py-2.5 rounded-xl border text-sm font-semibold transition cursor-pointer ${
+                              ieltsAccent === acc.id
+                                ? 'bg-[#0D5B4B] text-white border-[#0D5B4B]'
+                                : 'bg-white border-[#D8D1C2] text-[#1A2624] hover:border-[#0D5B4B]'
+                            }`}
+                          >
+                            {acc.l}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">কুয়েতে যাওয়ার আর কত দিন বাকি?</label>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2.5">
+                        {[
+                          { v: 15, l: '১৫ দিন' },
+                          { v: 30, l: '১ মাস (৩০ দিন)' },
+                          { v: 60, l: '২ মাস' },
+                          { v: 0, l: 'কুয়েতেই আছি' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.v}
+                            type="button"
+                            onClick={() => setForm({ ...form, daysUntilTravel: opt.v })}
+                            className={`px-3 py-2.5 rounded-xl border text-sm font-semibold transition cursor-pointer ${
+                              Number(form.daysUntilTravel) === opt.v
+                                ? 'bg-[#0D5C4B] text-white border-[#0D5C4B]'
+                                : 'bg-white border-[#D8D1C2] text-[#1A2624] hover:border-[#0D5C4B]'
+                            }`}
+                          >
+                            {opt.l}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-semibold text-[#1A2624] mb-1.5">কুয়েতে কী ধরনের কাজ/রুটিন হবে? (ঐচ্ছিক)</label>
+                      <input
+                        type="text"
+                        maxLength={180}
+                        value={form.workContext}
+                        onChange={(e) => setForm({ ...form, workContext: e.target.value })}
+                        placeholder="যেমন: সুপারমার্কেটে কাজ, নিজে বাজার করা, রেস্টুরেন্টে খাওয়া..."
+                        className="w-full px-4 py-3 rounded-xl border border-[#D8D1C2] bg-[#FBF9F4] focus:outline-none focus:ring-2 focus:ring-[#0D5C4B]/30 focus:border-[#0D5C4B] text-sm"
+                      />
+                    </div>
+                  </>
+                )}
               </div>
             )}
 

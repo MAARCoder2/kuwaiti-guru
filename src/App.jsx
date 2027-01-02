@@ -24,6 +24,8 @@ const LATENCY_HUD_STORAGE = 'kuwaiti_guru_show_latency_hud_v1';
 const SPEED_MODE_STORAGE = 'kuwaiti_guru_speed_mode_v1';
 const TTS_MODEL_STORAGE = 'kuwaiti_guru_tts_model_v1';
 const VOICE_NAME_STORAGE = 'kuwaiti_guru_voice_name_v1';
+const IELTS_ACCENT_STORAGE = 'ielts_accent_v1';
+const IELTS_TARGET_BAND_STORAGE = 'ielts_target_band_v1';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -40,7 +42,7 @@ export default function App() {
   const [activeDay, setActiveDay] = useState(1);
 
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsReason, setSettingsReason] = useState('manual'); // 'manual' | 'exhausted' | 'live_requires_key'
+  const [settingsReason, setSettingsReason] = useState('manual'); // 'manual' | 'exhausted' | 'live_requires_key' | 'full_mock_requires_key'
   const [quota, setQuota] = useState(null); // { freeTurnsLimit, freeTurnsUsed, remaining, role }
   const [quotaError, setQuotaError] = useState('');
 
@@ -79,6 +81,20 @@ export default function App() {
       return localStorage.getItem(VOICE_NAME_STORAGE) || 'Charon';
     } catch {
       return 'Charon';
+    }
+  });
+  const [ieltsAccent, setIeltsAccent] = useState(() => {
+    try {
+      return localStorage.getItem(IELTS_ACCENT_STORAGE) || 'british';
+    } catch {
+      return 'british';
+    }
+  });
+  const [ieltsTargetBand, setIeltsTargetBand] = useState(() => {
+    try {
+      return Number(localStorage.getItem(IELTS_TARGET_BAND_STORAGE)) || 7.0;
+    } catch {
+      return 7.0;
     }
   });
 
@@ -121,12 +137,46 @@ export default function App() {
 
   const openSettings = useCallback(
     (reason = 'manual') => {
-      const allowed = reason === 'exhausted' || reason === 'live_requires_key' ? reason : 'manual';
+      const allowed = ['exhausted', 'live_requires_key', 'full_mock_requires_key'].includes(reason)
+        ? reason
+        : 'manual';
       setSettingsReason(allowed);
       setShowSettings(true);
       refreshQuota();
     },
     [refreshQuota]
+  );
+
+  const handleChangeIeltsAccent = (next) => {
+    const val = ['british', 'american', 'australian'].includes(next) ? next : 'british';
+    setIeltsAccent(val);
+    try { localStorage.setItem(IELTS_ACCENT_STORAGE, val); } catch {}
+  };
+
+  const handleChangeIeltsTargetBand = (next) => {
+    const val = Math.max(5.5, Math.min(8.5, Number(next) || 7.0));
+    setIeltsTargetBand(val);
+    try { localStorage.setItem(IELTS_TARGET_BAND_STORAGE, String(val)); } catch {}
+  };
+
+  const handleSwitchSpace = useCallback(
+    async (nextSpaceId) => {
+      const safeSpace = nextSpaceId === 'bn__en-ielts' ? 'bn__en-ielts' : 'bn__ar-kw';
+      if (safeSpace === activeSpaceId) return;
+      const nextDay = Math.max(1, Math.min(30, Number(profile?.spaces?.[safeSpace]?.currentDay) || 1));
+      setProgressMap({});
+      setSessions([]);
+      setActiveDay(nextDay);
+      setActiveTab('teacher');
+      if (profile) {
+        const updated = { ...profile, activeSpaceId: safeSpace };
+        setProfile(updated);
+        if (userRef.current?.uid) {
+          saveLearnerProfile(userRef.current.uid, { activeSpaceId: safeSpace }).catch(() => {});
+        }
+      }
+    },
+    [activeSpaceId, profile]
   );
 
   const getAuthToken = useCallback(async () => {
@@ -348,18 +398,32 @@ export default function App() {
     <div className="min-h-screen bg-[#FBF9F4] flex flex-col">
       {/* Top App Bar (fixed so scroll never clips sticky backdrop layers) */}
       <header className="fixed top-0 left-0 right-0 z-30 bg-[#FBF9F4]/95 backdrop-blur-md border-b border-[#E6E0D3]">
-        <div className="max-w-4xl mx-auto px-4 h-[60px] flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#0D5B4B] flex items-center justify-center">
+        <div className="max-w-4xl mx-auto px-4 h-[60px] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#0D5B4B] flex items-center justify-center shrink-0">
               <Mic className="w-4 h-4 text-white" />
             </div>
-            <div>
-              <h1 className="text-base font-bold text-[#0D5B4B] leading-tight">কুয়েতি গুরু</h1>
-              <p className="text-[11px] text-[#4F635E] leading-tight">স্বাগতম, {profile.displayName}</p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <h1 className="text-sm sm:text-base font-bold text-[#0D5B4B] leading-tight truncate">
+                  {activeSpaceId === 'bn__en-ielts' ? 'IELTS গুরু' : 'কুয়েতি গুরু'}
+                </h1>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSwitchSpace(activeSpaceId === 'bn__en-ielts' ? 'bn__ar-kw' : 'bn__en-ielts')
+                  }
+                  className="px-2 py-0.5 rounded-full bg-[#E3F5EE] border border-[#B5DFD2] text-[#0D5B4B] text-[10px] font-bold shrink-0 cursor-pointer hover:bg-[#D5EEE4] transition"
+                  title="ভাষা স্পেস পরিবর্তন করুন"
+                >
+                  {activeSpaceId === 'bn__en-ielts' ? 'কুয়েতি ⇄' : 'IELTS ⇄'}
+                </button>
+              </div>
+              <p className="text-[11px] text-[#4F635E] leading-tight truncate">স্বাগতম, {profile.displayName}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             {/* Desktop nav */}
             <nav className="hidden sm:flex items-center gap-1 bg-[#EFEAE0] p-1 rounded-xl">
               {tabs.map((t) => {
@@ -415,6 +479,9 @@ export default function App() {
             ttsModel={ttsModel}
             voiceName={voiceName}
             spaceId={activeSpaceId}
+            ieltsAccent={ieltsAccent}
+            onChangeIeltsAccent={handleChangeIeltsAccent}
+            ieltsTargetBand={ieltsTargetBand}
             showLatencyHud={showLatencyHud}
             onOpenSettings={openSettings}
           />
@@ -422,7 +489,8 @@ export default function App() {
         {activeTab === 'plan' && (
           <PlanView
             progressMap={progressMap}
-            currentDay={profile.currentDay || 1}
+            currentDay={activeDay}
+            spaceId={activeSpaceId}
             onSelectDay={(d) => {
               setActiveDay(d);
               setActiveTab('teacher');
@@ -436,6 +504,7 @@ export default function App() {
             voiceAdapter={voiceAdapter}
             voiceName={voiceName}
             spaceId={activeSpaceId}
+            ieltsAccent={ieltsAccent}
             onOpenDay={(d) => {
               setActiveDay(d);
               setActiveTab('teacher');
@@ -449,6 +518,7 @@ export default function App() {
             progressMap={progressMap}
             sessions={sessions}
             geminiKey={geminiKey}
+            spaceId={activeSpaceId}
             onEditProfile={() => setEditingProfile(true)}
             onOpenSettings={() => openSettings('manual')}
             onSignOut={signOutUser}
@@ -498,6 +568,12 @@ export default function App() {
           onChangeTtsModel={handleChangeTtsModel}
           voiceName={voiceName}
           onChangeVoiceName={handleChangeVoiceName}
+          activeSpaceId={activeSpaceId}
+          onSwitchSpace={handleSwitchSpace}
+          ieltsAccent={ieltsAccent}
+          onChangeIeltsAccent={handleChangeIeltsAccent}
+          ieltsTargetBand={ieltsTargetBand}
+          onChangeIeltsTargetBand={handleChangeIeltsTargetBand}
           voiceAdapter={voiceAdapter}
           onSave={handleSaveGeminiKey}
           onClose={() => setShowSettings(false)}

@@ -51,6 +51,14 @@ import {
 } from '../lib/store';
 import { AgentModeOverlay } from './AgentModeOverlay';
 import { MixedText } from './MixedText';
+import IeltsMockSetupSheet from './IeltsMockSetupSheet';
+import IeltsCueCard from './IeltsCueCard';
+import IeltsBandReport from './IeltsBandReport';
+import { getIeltsAccent } from '../languagePacks/bn_en_ielts';
+import {
+  saveLocalIeltsReport,
+  serializeCompactIeltsReport,
+} from '../lib/ieltsScoring';
 
 function toBnDigits(n) {
   const map = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
@@ -73,10 +81,15 @@ export default function VoiceTeacherView({
   ttsModel = 'gemini-3.8-flash-tts',
   voiceName = 'Charon',
   spaceId = DEFAULT_SPACE_ID,
+  ieltsAccent = 'british',
+  onChangeIeltsAccent,
+  ieltsTargetBand = 7.0,
   showLatencyHud = false,
   onOpenSettings,
 }) {
   const pack = getLanguagePack(spaceId || profile?.activeSpaceId || DEFAULT_SPACE_ID);
+  const isIelts = pack.spaceId === 'bn__en-ielts';
+  const accentObj = getIeltsAccent(ieltsAccent);
   const studioTtsModel = pack.voiceConfig?.ttsModel || 'gemini-3.8-flash-tts';
   const lesson = pack.getDayLesson(activeDay);
   const [phraseIdx, setPhraseIdx] = useState(0);
@@ -85,10 +98,20 @@ export default function VoiceTeacherView({
   const [turns, setTurns] = useState([]);
   const [sending, setSending] = useState(false);
   const [language, setLanguage] = useState('bn'); // 'ar' | 'bn'
-  const [talkMode, setTalkMode] = useState('hold'); // 'hold' (default) | 'tap'
+  const [talkMode, setTalkMode] = useState('hold'); // 'hold' (default) | 'tap' | 'hands_free'
   const [agentEngineMode, setAgentEngineMode] = useState('cascade'); // 'cascade' (default) | 'live'
   const [liveMuted, setLiveMuted] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(true);
+
+  // IELTS Speaking Studio State (isolated to bn__en-ielts)
+  const [showIeltsSetup, setShowIeltsSetup] = useState(false);
+  const [ieltsPracticeMode, setIeltsPracticeMode] = useState('voice_lesson'); // taster | full_mock | pronunciation | voice_lesson
+  const [ieltsMockPart, setIeltsMockPart] = useState(1);
+  const [ieltsMockTurn, setIeltsMockTurn] = useState(1);
+  const [ieltsMockMaxTurns, setIeltsMockMaxTurns] = useState(4);
+  const [showCueCard, setShowCueCard] = useState(false);
+  const [ieltsReport, setIeltsReport] = useState(null);
+  const [ieltsEvaluating, setIeltsEvaluating] = useState(false);
 
   // Agent Mode Overlay & Native Audio + Gemini Native TTS
   const [agentOpen, setAgentOpen] = useState(false);
@@ -120,6 +143,7 @@ export default function VoiceTeacherView({
   const liveAdapterRef = useRef(null);
   const activeTurnAbortRef = useRef(null);
   const recTimerRef = useRef(null);
+  const handsFreeTimerRef = useRef(null);
   const pressStartedAtRef = useRef(0);
   const recordingStartedAtRef = useRef(0);
   const holdingRef = useRef(false);
@@ -134,11 +158,24 @@ export default function VoiceTeacherView({
   const turnsRef = useRef([]);
   const profileRef = useRef(profile);
   const geminiKeyRef = useRef(geminiKey);
+  const talkModeRef = useRef(talkMode);
+  const agentOpenRef = useRef(agentOpen);
+  const ieltsPracticeModeRef = useRef(ieltsPracticeMode);
+  const ieltsMockPartRef = useRef(ieltsMockPart);
+  const ieltsMockTurnRef = useRef(ieltsMockTurn);
+  const ieltsMockMaxTurnsRef = useRef(ieltsMockMaxTurns);
+  const ieltsMockTranscriptsRef = useRef([]);
   const chatEndRef = useRef(null);
 
   turnsRef.current = turns;
   profileRef.current = profile;
   geminiKeyRef.current = geminiKey;
+  talkModeRef.current = talkMode;
+  agentOpenRef.current = agentOpen;
+  ieltsPracticeModeRef.current = ieltsPracticeMode;
+  ieltsMockPartRef.current = ieltsMockPart;
+  ieltsMockTurnRef.current = ieltsMockTurn;
+  ieltsMockMaxTurnsRef.current = ieltsMockMaxTurns;
 
   const currentPhrase = lesson.phrases[phraseIdx] || lesson.phrases[0];
   const phraseStatus = progressMap[currentPhrase?.id]?.status || 'new';
@@ -173,23 +210,40 @@ export default function VoiceTeacherView({
           setTurns(loaded);
         } else {
           const name = profile?.displayName || 'বন্ধু';
-          setTurns([
-            {
-              id: 'welcome_' + activeDay,
-              role: 'assistant',
-              banglaText: `আসসালামু আলাইকুম ${name}! আমি তোমার উস্তাদ কুয়েতি। নিচের এজেন্ট বাটনে ট্যাপ করে যেকোনো প্রশ্ন বা কুয়েতি বাক্য বলো — আমি একই উষ্ণ কণ্ঠে বুঝিয়ে দেব!`,
-              arabicHarakat: lesson.phrases[0].arabicHarakat,
-              arabicPlain: lesson.phrases[0].arabicPlain,
-              banglaPronunciation: lesson.phrases[0].banglaPronunciation,
-              banglaMeaning: lesson.phrases[0].banglaMeaning,
-              dialectNote: lesson.phrases[0].dialectNote,
-              engineMode: 'builtin',
-            },
-          ]);
+          const first = lesson.phrases[0] || {};
+          if (isIelts) {
+            setTurns([
+              {
+                id: 'welcome_ielts_' + activeDay,
+                role: 'assistant',
+                banglaText: `স্বাগতম ${name}! আমি তোমার IELTS Mentor। উপরের "Mock / Practice Setup" থেকে Taster Mock, Full Mock অথবা Pronunciation Trainer শুরু করো — অথবা সরাসরি নিচের এজেন্ট বাটনে ট্যাপ করো!`,
+                arabicHarakat: first.promptEn || first.sampleBand7 || '',
+                arabicPlain: first.promptEn || first.sampleBand7 || '',
+                banglaPronunciation: first.ipaFocus || '',
+                banglaMeaning: first.banglaTip || '',
+                dialectNote: lesson.frameworkEn || 'Direct → Reason → Example',
+                engineMode: 'builtin',
+              },
+            ]);
+          } else {
+            setTurns([
+              {
+                id: 'welcome_' + activeDay,
+                role: 'assistant',
+                banglaText: `আসসালামু আলাইকুম ${name}! আমি তোমার উস্তাদ কুয়েতি। নিচের এজেন্ট বাটনে ট্যাপ করে যেকোনো প্রশ্ন বা কুয়েতি বাক্য বলো — আমি একই উষ্ণ কণ্ঠে বুঝিয়ে দেব!`,
+                arabicHarakat: first.arabicHarakat || '',
+                arabicPlain: first.arabicPlain || '',
+                banglaPronunciation: first.banglaPronunciation || '',
+                banglaMeaning: first.banglaMeaning || '',
+                dialectNote: first.dialectNote || '',
+                engineMode: 'builtin',
+              },
+            ]);
+          }
         }
       })
       .catch(() => {});
-  }, [activeDay, user?.uid, effectiveSpaceId]);
+  }, [activeDay, user?.uid, effectiveSpaceId, isIelts]);
 
   useEffect(() => {
     const id = setInterval(() => setSessionSeconds((s) => s + 1), 1000);
@@ -235,8 +289,16 @@ export default function VoiceTeacherView({
     }
   };
 
+  const clearHandsFreeTimer = () => {
+    if (handsFreeTimerRef.current) {
+      clearTimeout(handsFreeTimerRef.current);
+      handsFreeTimerRef.current = null;
+    }
+  };
+
   // Centralized hard mic release — turns off Android/iOS green mic indicator immediately
   const cancelActiveRecorder = () => {
+    clearHandsFreeTimer();
     abortInflightTurn();
     stopLiveSession();
     holdingRef.current = false;
@@ -518,6 +580,23 @@ export default function VoiceTeacherView({
     const turnAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
     activeTurnAbortRef.current = turnAbort;
 
+    const currentIeltsMode = isIelts ? ieltsPracticeModeRef.current : '';
+    const isIeltsMockActive =
+      isIelts && (currentIeltsMode === 'taster' || currentIeltsMode === 'full_mock');
+    const ieltsMeta = isIelts
+      ? {
+          practiceMode: currentIeltsMode || 'voice_lesson',
+          accent: accentObj.id,
+          targetBand: Number(ieltsTargetBand) || 7.0,
+          mockPart: ieltsMockPartRef.current,
+          mockTurn: ieltsMockTurnRef.current,
+          mockMaxTurns: ieltsMockMaxTurnsRef.current,
+          cueCardTopic: lesson?.cueCard?.topic || lesson?.titleEn || '',
+          targetSentence: currentPhrase?.ipaSentence || currentPhrase?.sampleBand7 || '',
+          ipaFocus: currentPhrase?.ipaFocus || '',
+        }
+      : null;
+
     try {
       const data = voiceAdapter
         ? await voiceAdapter.sendTurn({
@@ -531,6 +610,7 @@ export default function VoiceTeacherView({
             phraseId: currentPhrase.id,
             mode,
             speedMode,
+            ieltsMeta,
             recentTurns: historyForModel,
             signal: turnAbort?.signal || null,
           })
@@ -551,6 +631,7 @@ export default function VoiceTeacherView({
         Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - turnStartMs);
       const llmModel = data.llmModel || data.model || '';
       const llmAttempts = Number(data.llmAttempts) || 1;
+      const llmFailReason = data.llmFailReason || '';
 
       // Handle server-enforced 30 lifetime free voice turns exhausted
       if (data.quotaExhausted) {
@@ -574,6 +655,7 @@ export default function VoiceTeacherView({
           ttsMs: 0,
           llmModel,
           llmAttempts,
+          llmFailReason,
           totalMs: encodeMs + llmMs,
         });
         setOrbState('idle');
@@ -585,6 +667,20 @@ export default function VoiceTeacherView({
       }
 
       const resolvedTranscript = sanitizeDisplayText((data.userTranscript || '').trim()) || '🎤 ভয়েস বার্তা';
+      if (isIeltsMockActive) {
+        ieltsMockTranscriptsRef.current = [
+          ...ieltsMockTranscriptsRef.current,
+          { role: 'user', part: ieltsMockPartRef.current, text: resolvedTranscript },
+          { role: 'examiner', part: Number(data.mockPart) || ieltsMockPartRef.current, text: data.spokenScript || data.banglaReply || '' },
+        ];
+        if (data.mockPart) {
+          setIeltsMockPart(Number(data.mockPart));
+          ieltsMockPartRef.current = Number(data.mockPart);
+        }
+        const nextTurnNum = ieltsMockTurnRef.current + 1;
+        setIeltsMockTurn(nextTurnNum);
+        ieltsMockTurnRef.current = nextTurnNum;
+      }
       const finalizedUserTurn = {
         id: userTurnId,
         spaceId: effectiveSpaceId,
@@ -740,16 +836,44 @@ export default function VoiceTeacherView({
           safeUpdateTurnStatus(assistantTurnId, { turnStatus: 'delivered', heardRatio: 1 });
         }
         setOrbState('idle');
+
+        // Auto-score Mock test if examiner concluded the final turn
+        if (isIeltsMockActive && data.mockShouldFinish) {
+          handleFinishIeltsMock();
+          return;
+        }
+
+        // Safe Hands-Free auto-listen (~350ms after examiner finishes speaking)
+        if (
+          talkModeRef.current === 'hands_free' &&
+          agentOpenRef.current &&
+          !agentCancelledRef.current &&
+          (typeof document === 'undefined' || !document.hidden)
+        ) {
+          clearHandsFreeTimer();
+          handsFreeTimerRef.current = setTimeout(() => {
+            handsFreeTimerRef.current = null;
+            if (
+              talkModeRef.current === 'hands_free' &&
+              agentOpenRef.current &&
+              !agentCancelledRef.current &&
+              (typeof document === 'undefined' || !document.hidden)
+            ) {
+              beginRecording(true);
+            }
+          }, 350);
+        }
       };
 
       const canSynthesize =
         data.mode === 'gemini' && Boolean(fullSpoken) && (Boolean(geminiKey) || Boolean(data.turnId));
+      const effectiveTtsStyle = isIelts ? accentObj.ttsStyle : undefined;
 
       await playOrGenerateCachedSpeech({
         cacheKey,
         text: fullSpoken,
         playbackRate: 1.0,
-        fallbackLang: 'tutor',
+        fallbackLang: isIelts ? accentObj.fallbackLang : 'tutor',
         fallbackText: assistantTurn.banglaText,
         streamFn: canSynthesize && voiceAdapter?.synthesizeStream
           ? ({ signal, onChunk }) =>
@@ -757,6 +881,7 @@ export default function VoiceTeacherView({
                 text: fullSpoken,
                 turnId: data.turnId || assistantTurnId,
                 arabicOnly: false,
+                style: effectiveTtsStyle,
                 voiceName,
                 ttsModel,
                 signal,
@@ -769,6 +894,7 @@ export default function VoiceTeacherView({
                 text: fullSpoken,
                 turnId: data.turnId || assistantTurnId,
                 arabicOnly: false,
+                style: effectiveTtsStyle,
                 voiceName,
                 ttsModel,
                 signal,
@@ -786,6 +912,7 @@ export default function VoiceTeacherView({
               ttsMs: nextTts,
               llmModel,
               llmAttempts,
+              llmFailReason,
               cacheHit: Boolean(cacheHit),
               totalMs: encodeMs + llmMs + nextTts,
             };
@@ -1170,6 +1297,15 @@ export default function VoiceTeacherView({
       onMaxDuration: () => {
         finishHoldRecording(false);
       },
+      onSilenceEnd:
+        talkModeRef.current === 'hands_free'
+          ? () => {
+              if (!agentCancelledRef.current && recorderRef.current === recorder) {
+                finishHoldRecording(false);
+              }
+            }
+          : undefined,
+      silenceMs: 2200,
       onError: (err) => {
         holdingRef.current = false;
         tapRecordingRef.current = false;
@@ -1191,7 +1327,7 @@ export default function VoiceTeacherView({
         }
         setOrbState('idle');
       },
-      maxDurationMs: 25000,
+      maxDurationMs: isIelts && ieltsMockPartRef.current === 2 ? 120000 : 25000,
     });
 
     recorderRef.current = recorder;
@@ -1349,6 +1485,99 @@ export default function VoiceTeacherView({
     );
 
     triggerHarnessReflection(1);
+  };
+
+  const handleStartIeltsSetup = ({ mode: selectedMode, accent: nextAccent, talkMode: nextTalk }) => {
+    setShowIeltsSetup(false);
+    if (nextAccent && typeof onChangeIeltsAccent === 'function') {
+      onChangeIeltsAccent(nextAccent);
+    }
+    const safeTalk = nextTalk === 'hands_free' ? 'hands_free' : 'hold';
+    setTalkMode(safeTalk);
+    talkModeRef.current = safeTalk;
+
+    const chosenMode = selectedMode || 'voice_lesson';
+    setIeltsPracticeMode(chosenMode);
+    ieltsPracticeModeRef.current = chosenMode;
+
+    if (chosenMode === 'taster' || chosenMode === 'full_mock') {
+      const maxT = chosenMode === 'taster' ? 4 : 12;
+      setIeltsMockPart(1);
+      ieltsMockPartRef.current = 1;
+      setIeltsMockTurn(1);
+      ieltsMockTurnRef.current = 1;
+      setIeltsMockMaxTurns(maxT);
+      ieltsMockMaxTurnsRef.current = maxT;
+      ieltsMockTranscriptsRef.current = [];
+      setIeltsReport(null);
+      setArabicSubtitle(
+        chosenMode === 'taster'
+          ? 'Good morning. Let us begin your short speaking mock test. Could you tell me about where you live?'
+          : 'Good morning. This is your full IELTS Speaking practice test. Let us start with Part 1: could you tell me your full name and what you do?'
+      );
+      setArabicPlainSubtitle('');
+      setBanglaSubtitle('');
+      setBanglaTextForReplay('');
+    } else if (chosenMode === 'pronunciation') {
+      const target = currentPhrase?.ipaSentence || currentPhrase?.sampleBand7 || currentPhrase?.promptEn || '';
+      setArabicSubtitle(target);
+      setBanglaSubtitle(currentPhrase?.ipaFocus ? `IPA Focus: ${currentPhrase.ipaFocus}` : 'বাক্যটি স্পষ্টভাবে পড়ে শোনান।');
+    }
+
+    openAgentMode();
+  };
+
+  const handleFinishIeltsMock = async () => {
+    cancelActiveRecorder();
+    stopSpeaking();
+    setAgentOpen(false);
+    const transcripts = ieltsMockTranscriptsRef.current || [];
+    if (!transcripts.some((t) => t.role === 'user')) {
+      setAgentNotice('মক মূল্যায়নের জন্য কমপক্ষে ১টি উত্তর দিন।');
+      return;
+    }
+    if (!voiceAdapter || typeof voiceAdapter.evaluateMock !== 'function') return;
+
+    setIeltsEvaluating(true);
+    try {
+      const res = await voiceAdapter.evaluateMock({
+        turnId: generateClientId('ielts_eval'),
+        transcripts,
+        accent: accentObj.id,
+        targetBand: Number(ieltsTargetBand) || 7.0,
+        mockType: ieltsPracticeModeRef.current === 'full_mock' ? 'full_mock' : 'taster',
+        topic: lesson?.titleEn || 'IELTS Speaking Mock',
+      });
+      if (res?.quota) onQuotaUpdate?.(res.quota);
+      if (res?.quotaExhausted) {
+        onOpenSettings?.('exhausted');
+        return;
+      }
+      if (res?.ok && res.report) {
+        setIeltsReport(res.report);
+        if (user?.uid) {
+          saveLocalIeltsReport(user.uid, res.report);
+          const compact = serializeCompactIeltsReport(res.report);
+          logPracticeSession(user.uid, {
+            spaceId: 'bn__en-ielts',
+            dayNumber: activeDay,
+            topic: `${res.report.mockType === 'full_mock' ? 'Full' : 'Taster'} Mock · ${lesson?.titleEn || 'Speaking'}`.slice(0, 110),
+            mode: 'quiz',
+            durationMinutes: Math.max(1, Math.round(sessionSeconds / 60)),
+            practicedCount: transcripts.filter((t) => t.role === 'user').length,
+            masteredCount: 0,
+            weakPhrases: [],
+            teacherFeedback: compact,
+          }).catch(() => {});
+        }
+      } else {
+        setAgentError(res?.error || 'ব্যান্ড রিপোর্ট তৈরি করা যায়নি।');
+      }
+    } catch (e) {
+      setAgentError(e?.message || 'ব্যান্ড রিপোর্ট তৈরি করা যায়নি।');
+    } finally {
+      setIeltsEvaluating(false);
+    }
   };
 
   return (
@@ -1530,6 +1759,61 @@ export default function VoiceTeacherView({
           <button onClick={() => setSessionSavedMsg('')} className="text-xs underline cursor-pointer">
             বন্ধ
           </button>
+        </div>
+      )}
+
+      {/* IELTS Speaking Studio Bar (shown ONLY in bn__en-ielts space!) */}
+      {isIelts && (
+        <div className="bg-white rounded-2xl border border-[#E6E0D3] p-3.5 space-y-3 shadow-xs">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E3F5EE] border border-[#B5DFD2] text-[#0D5B4B] text-[10px] font-bold">
+                Part {lesson.examPart || 1} · {accentObj.label}
+              </span>
+              <p className="text-xs font-bold text-[#1A2624] mt-1">
+                {lesson.frameworkEn || 'Direct → Reason → Example'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setShowIeltsSetup(true)}
+                className="px-3 py-2 rounded-xl bg-[#0D5B4B] hover:bg-[#094438] text-white text-xs font-bold cursor-pointer"
+              >
+                Mock / Practice Setup
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCueCard((v) => !v)}
+                className="px-3 py-2 rounded-xl bg-[#FDF7E9] border border-[#EEDBB0] text-[#7C5511] text-xs font-bold cursor-pointer"
+              >
+                {showCueCard ? 'Cue Card লুকান' : 'Part 2 Cue Card'}
+              </button>
+            </div>
+          </div>
+          {ieltsEvaluating && (
+            <div className="rounded-xl bg-[#FDF7E9] border border-[#EEDBB0] px-3 py-2 text-xs font-semibold text-[#7C5511]">
+              আপনার মক টেস্টের উত্তর বিশ্লেষণ করে ৪-পিলার ব্যান্ড রিপোর্ট তৈরি হচ্ছে...
+            </div>
+          )}
+          {showCueCard && (
+            <IeltsCueCard
+              topic={lesson.cueCard?.topic || currentPhrase?.promptEn || 'Describe a memorable experience in your life.'}
+              bullets={lesson.cueCard?.bullets}
+              onStartSpeaking={() => {
+                setIeltsMockPart(2);
+                ieltsMockPartRef.current = 2;
+                openAgentMode();
+              }}
+              onFinishSpeaking={() => {
+                setShowCueCard(false);
+                setIeltsMockPart(3);
+                ieltsMockPartRef.current = 3;
+                openAgentMode();
+              }}
+              onClose={() => setShowCueCard(false)}
+            />
+          )}
         </div>
       )}
 
@@ -1788,6 +2072,19 @@ export default function VoiceTeacherView({
         state={orbState}
         language={language}
         onLanguageChange={(nextLang) => setLanguage(nextLang)}
+        isIelts={isIelts}
+        teacherName={pack.teacherName || 'উস্তাদ কুয়েতি'}
+        ieltsPracticeMode={isIelts ? ieltsPracticeMode : ''}
+        ieltsMockPart={ieltsMockPart}
+        ieltsMockTurn={ieltsMockTurn}
+        ieltsMockMaxTurns={ieltsMockMaxTurns}
+        onFinishIeltsMock={handleFinishIeltsMock}
+        onExitHandsFree={() => {
+          clearHandsFreeTimer();
+          if (orbState === 'listening') finishHoldRecording(true);
+          setTalkMode('hold');
+          talkModeRef.current = 'hold';
+        }}
         agentEngineMode={agentEngineMode}
         onAgentEngineModeChange={handleAgentEngineModeChange}
         liveMuted={liveMuted}
@@ -1796,8 +2093,10 @@ export default function VoiceTeacherView({
         onEndLive={closeAgentMode}
         talkMode={talkMode}
         onTalkModeChange={(nextMode) => {
+          clearHandsFreeTimer();
           if (orbState === 'listening') finishHoldRecording(true);
           setTalkMode(nextMode);
+          talkModeRef.current = nextMode;
         }}
         micStatus={micStatus}
         onRequestMic={handleRequestMic}
@@ -1832,6 +2131,43 @@ export default function VoiceTeacherView({
         onRetry={handleRequestMic}
         onClose={closeAgentMode}
       />
+
+      {isIelts && (
+        <IeltsMockSetupSheet
+          isOpen={showIeltsSetup}
+          onClose={() => setShowIeltsSetup(false)}
+          hasByoKey={Boolean(geminiKey)}
+          accent={accentObj.id}
+          onChangeAccent={onChangeIeltsAccent}
+          talkMode={talkMode}
+          onChangeTalkMode={(m) => {
+            setTalkMode(m);
+            talkModeRef.current = m;
+          }}
+          onStart={handleStartIeltsSetup}
+          onRequireKey={() => {
+            setShowIeltsSetup(false);
+            onOpenSettings?.('full_mock_requires_key');
+          }}
+        />
+      )}
+
+      {isIelts && ieltsReport && (
+        <IeltsBandReport
+          report={ieltsReport}
+          onNewMock={() => {
+            setIeltsReport(null);
+            setShowIeltsSetup(true);
+          }}
+          onPracticeWeak={() => {
+            setIeltsReport(null);
+            setIeltsPracticeMode('voice_lesson');
+            ieltsPracticeModeRef.current = 'voice_lesson';
+            openAgentMode();
+          }}
+          onClose={() => setIeltsReport(null)}
+        />
+      )}
     </div>
   );
 }

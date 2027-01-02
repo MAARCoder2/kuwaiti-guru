@@ -1,6 +1,11 @@
 import React from 'react';
-import { Flame, Clock, Brain, Award, UserCog, KeyRound, LogOut, Calendar } from 'lucide-react';
-import { getAllPhrases } from '../data/curriculum';
+import { Flame, Clock, Brain, Award, UserCog, KeyRound, LogOut, Calendar, BarChart3 } from 'lucide-react';
+import { getLanguagePack, DEFAULT_SPACE_ID } from '../languagePacks/registry';
+import {
+  loadLocalIeltsReports,
+  parseCompactIeltsReport,
+  IELTS_DISCLAIMER_BN,
+} from '../lib/ieltsScoring';
 
 export default function ProgressView({
   user,
@@ -8,15 +13,19 @@ export default function ProgressView({
   progressMap,
   sessions,
   geminiKey,
+  spaceId = DEFAULT_SPACE_ID,
   onEditProfile,
   onOpenSettings,
   onSignOut,
 }) {
-  const totalPhrases = getAllPhrases().length;
-  const values = Object.values(progressMap);
+  const pack = getLanguagePack(spaceId);
+  const isIelts = pack.spaceId === 'bn__en-ielts';
+  const totalPhrases = Math.max(1, pack.getAllPhrases().length);
+  const values = Object.values(progressMap || {});
   const mastered = values.filter((v) => v.status === 'mastered').length;
   const weak = values.filter((v) => v.status === 'weak').length;
   const confidence = Math.min(100, Math.max(profile?.confidenceScore || 12, Math.round((mastered / totalPhrases) * 100)));
+  const localReports = isIelts && user?.uid ? loadLocalIeltsReports(user.uid) : [];
 
   return (
     <div className="space-y-5 pb-8">
@@ -33,7 +42,10 @@ export default function ProgressView({
           <div>
             <h2 className="text-lg font-bold text-[#1A2624]">{profile?.displayName || 'বন্ধু'}</h2>
             <p className="text-xs text-[#4F635E]">
-              দৈনিক লক্ষ্য: {profile?.dailyMinutes || 20} মিনিট · কুয়েত যাত্রা: {profile?.daysUntilTravel ?? 30} দিন বাকি
+              দৈনিক লক্ষ্য: {profile?.dailyMinutes || 20} মিনিট
+              {isIelts
+                ? ' · মোড: IELTS Speaking'
+                : ` · কুয়েত যাত্রা: ${profile?.daysUntilTravel ?? 30} দিন বাকি`}
             </p>
           </div>
         </div>
@@ -70,7 +82,7 @@ export default function ProgressView({
           <p className="text-2xl font-bold text-[#1A2624]">
             {mastered}/{totalPhrases}
           </p>
-          <p className="text-xs text-[#4F635E]">পারদর্শী বাক্য</p>
+          <p className="text-xs text-[#4F635E]">{isIelts ? 'পারদর্শী টপিক' : 'পারদর্শী বাক্য'}</p>
         </div>
         <div className="bg-white rounded-2xl p-4 border border-[#E6E0D3]">
           <Calendar className="w-5 h-5 text-[#C84B4B] mb-1.5" />
@@ -82,7 +94,9 @@ export default function ProgressView({
       {/* Confidence Meter */}
       <div className="bg-white rounded-2xl p-5 border border-[#E6E0D3]">
         <div className="flex items-center justify-between mb-2">
-          <h3 className="font-bold text-[#1A2624]">কুয়েতি কথা বলার প্রস্তুতি</h3>
+          <h3 className="font-bold text-[#1A2624]">
+            {isIelts ? 'IELTS Speaking প্রস্তুতি' : 'কুয়েতি কথা বলার প্রস্তুতি'}
+          </h3>
           <span className="text-base font-bold text-[#0D5C4B]">{confidence}%</span>
         </div>
         <div className="h-3 bg-[#EAE4D7] rounded-full overflow-hidden">
@@ -92,21 +106,71 @@ export default function ProgressView({
           />
         </div>
         <p className="text-xs text-[#4F635E] mt-2">
-          প্রতিটি বাক্য পারদর্শী করলে ও সেশন সেভ করলে আপনার প্রস্তুতির স্কোর বাড়তে থাকবে।
+          {isIelts
+            ? 'প্রতিটি টপিক ও মক টেস্ট শেষ করলে আপনার প্রস্তুতির অগ্রগতি বাড়তে থাকবে।'
+            : 'প্রতিটি বাক্য পারদর্শী করলে ও সেশন সেভ করলে আপনার প্রস্তুতির স্কোর বাড়তে থাকবে।'}
         </p>
       </div>
+
+      {/* IELTS Mock History Card (only when IELTS space is active) */}
+      {isIelts && (
+        <div className="bg-white rounded-2xl p-5 border border-[#E6E0D3] space-y-3">
+          <div className="flex items-center gap-2">
+            <BarChart3 className="w-5 h-5 text-[#0D5B4B]" />
+            <h3 className="font-bold text-[#1A2624]">সাম্প্রতিক মক টেস্ট ও ব্যান্ড ইতিহাস</h3>
+          </div>
+          {localReports.length === 0 ? (
+            <p className="text-sm text-[#4F635E]">
+              এখনো কোনো মক টেস্ট দেওয়া হয়নি। ক্লাস ট্যাব থেকে <strong>Taster Mock</strong> বা <strong>Full Mock</strong> শুরু করুন।
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {localReports.slice(0, 8).map((r) => (
+                <div key={r.id} className="p-3.5 rounded-xl bg-[#FBF9F4] border border-[#E6E0D3] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-bold text-sm text-[#1A2624]" dir="ltr">
+                      {r.mockType === 'full_mock' ? 'Full Mock' : 'Taster Mock'} · {r.accent}
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-[#0D5B4B] text-white text-xs font-bold">
+                      Band {r.overallBand}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5 text-[11px] font-semibold text-[#4F635E]" dir="ltr">
+                    <span>FC: {r.fluencyCoherence?.band}</span>
+                    <span>LR: {r.lexicalResource?.band}</span>
+                    <span>GR: {r.grammaticalRange?.band}</span>
+                    <span>P: {r.pronunciation?.band}</span>
+                  </div>
+                  {r.nextWeekFocusBn && (
+                    <p className="text-xs text-[#7C5511] bg-[#FDF7E9] border border-[#EEDBB0] rounded-lg px-2.5 py-1.5">
+                      পরবর্তী ফোকাস: {r.nextWeekFocusBn}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="text-[11px] text-[#7C5511] bg-[#FDF7E9] border border-[#EEDBB0] rounded-lg px-3 py-1.5">
+            {IELTS_DISCLAIMER_BN}
+          </p>
+        </div>
+      )}
 
       {/* Teacher Memory & Mini Harness² Card */}
       <div className="bg-[#FDF8EC] rounded-2xl p-5 border border-[#EEDBB0] space-y-3">
         <div className="flex items-center gap-2">
           <Brain className="w-5 h-5 text-[#9B6A18]" />
-          <h3 className="font-bold text-[#7C5511]">উস্তাদের মেমোরি ও অ্যাডাপ্টিভ লার্নিং</h3>
+          <h3 className="font-bold text-[#7C5511]">
+            {isIelts ? 'IELTS Mentor নোট ও অগ্রগতি' : 'উস্তাদের মেমোরি ও অ্যাডাপ্টিভ লার্নিং'}
+          </h3>
         </div>
         <p className="text-sm text-[#4F390F] leading-relaxed">
-          {profile?.teacherMemory || 'এখনো কোনো সেশন নোট নেই। প্রথম ক্লাস শুরু করলেই আমি আপনার অগ্রগতি লিখে রাখব!'}
+          {profile?.spaces?.[spaceId]?.teacherMemorySummary ||
+            profile?.teacherMemory ||
+            'এখনো কোনো সেশন নোট নেই। প্রথম ক্লাস শুরু করলেই আমি আপনার অগ্রগতি লিখে রাখব!'}
         </p>
 
-        {profile?.learnerHarness && (
+        {!isIelts && profile?.learnerHarness && (
           <div className="pt-3 border-t border-[#EEDBB0] space-y-2 text-xs text-[#4F390F]">
             {profile.learnerHarness.nextSessionFocus && (
               <p>
@@ -150,10 +214,12 @@ export default function ProgressView({
           </div>
           <div>
             <h3 className="font-bold text-sm text-[#1A2624]">
-              এআই ইঞ্জিন: {geminiKey ? 'Gemini AI সক্রিয় ✓' : 'বিল্ট-ইন স্মার্ট টিউটর'}
+              এআই ইঞ্জিন: {geminiKey ? 'Gemini AI সক্রিয় ✓' : '৩০টি ফ্রি টার্ন সার্ভার মোড'}
             </h3>
             <p className="text-xs text-[#4F635E]">
-              ফ্রি Gemini API কী যোগ করলে উস্তাদ আরও জীবন্ত ও মুক্ত কথোপকথন করতে পারবেন।
+              {isIelts
+                ? 'Full Mock (11–14 min) এবং আনলিমিটেড প্র্যাকটিসের জন্য আপনার ফ্রি Gemini API কী যোগ করুন।'
+                : 'ফ্রি Gemini API কী যোগ করলে উস্তাদ আনলিমিটেড ও লাইভ কথোপকথন করতে পারবেন।'}
             </p>
           </div>
         </div>
@@ -172,17 +238,26 @@ export default function ProgressView({
           <p className="text-sm text-[#4F635E]">এখনো কোনো সেশন সেভ করা হয়নি। ক্লাস শেষে "সেশন সেভ" বাটনে চাপ দিন।</p>
         ) : (
           <div className="space-y-2.5">
-            {sessions.slice(0, 8).map((s) => (
-              <div key={s.id} className="p-3 rounded-xl bg-[#FBF9F4] border border-[#EFEADE] text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-[#1A2624]">
-                    দিন {s.dayNumber}: {s.topic}
-                  </span>
-                  <span className="text-xs font-bold text-[#0D5C4B]">{s.durationMinutes} মিনিট</span>
+            {sessions.slice(0, 8).map((s) => {
+              const compactIelts = parseCompactIeltsReport(s.teacherFeedback);
+              return (
+                <div key={s.id} className="p-3 rounded-xl bg-[#FBF9F4] border border-[#EFEADE] text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#1A2624]">
+                      দিন {s.dayNumber}: {s.topic}
+                    </span>
+                    <span className="text-xs font-bold text-[#0D5C4B]">{s.durationMinutes} মিনিট</span>
+                  </div>
+                  {compactIelts ? (
+                    <p className="text-xs font-bold text-[#0D5B4B] mt-1" dir="ltr">
+                      Band {compactIelts.o} · FC {compactIelts.fc} · LR {compactIelts.lr} · GR {compactIelts.gr} · P {compactIelts.pr}
+                    </p>
+                  ) : (
+                    s.teacherFeedback && <p className="text-xs text-[#4F635E] mt-1">{s.teacherFeedback}</p>
+                  )}
                 </div>
-                {s.teacherFeedback && <p className="text-xs text-[#4F635E] mt-1">{s.teacherFeedback}</p>}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
